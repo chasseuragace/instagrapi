@@ -110,6 +110,7 @@ celerybeat.pid
 
 # Environments
 .env
+scripts/instagram-import.env
 .venv
 env/
 venv/

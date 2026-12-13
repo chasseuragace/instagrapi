@@ -93,6 +93,13 @@ Practical scripts live in [examples/README.md](examples/README.md). They cover s
 downloads, feed uploads, Reels and Trial Reels, story uploads, Direct messages, proxies, challenge handling, and optional
 curl-backed public transport.
 
+## Store-ecommerce workspace integration
+
+This checkout also contains local workflow files that connect Instagram
+catalogue preparation to the separate Admin/API and Storefront repositories.
+See [the ecosystem workflow guide](docs/store-ecommerce-integration.md) for
+each repository's role and the Instagram-export-to-store-import handoff.
+
 ## Session Persistence
 
 ``` python

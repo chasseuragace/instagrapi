@@ -1,0 +1,663 @@
+#!/usr/bin/env python3
+"""Curate an instagrapi profile export and create a draft catalogue ZIP.
+
+LLM calls are batched and used only to interpret product captions. Code handles
+source-file validation, explicit/default pricing, grouping, and ZIP generation.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+
+WORKSPACE = Path(__file__).resolve().parents[1]
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_SOURCE = WORKSPACE / "downloads"
+DEFAULT_PRICE = 1_000
+DEFAULT_STOCK = 0
+MAX_IMAGE_BYTES = 12 * 1024 * 1024
+MAX_ZIP_BYTES = 500 * 1024 * 1024
+MAX_FILES = 2_000
+SIZE_ORDER = ["XXS", "XS", "S", "M", "L", "XL", "XXL", "XXXL", "FREE SIZE", "ONE SIZE"]
+PRICE_PATTERN = re.compile(
+    r"(?i)(?:price\s*:?\s*(?:(?:rs\.?|npr|₹)\s*)?|(?:rs\.?|npr|₹)\s*)([0-9][0-9,]*)"
+)
+PRODUCT_HINTS = re.compile(
+    r"(?i)\b(hoodie|sweatshirt|t-?shirt|tee|shirt|jacket|coat|pants|trouser|jeans|shorts|cap|hat|shoe|sneaker|bag)\b"
+)
+PHONE = re.compile(r"(?<!\w)(?:\+?\d[\d\s().-]{7,}\d)(?!\w)")
+EMAIL = re.compile(r"\b[^\s@]+@[^\s@]+\.[^\s@]+\b")
+
+
+def load_dotenv(path: Path) -> None:
+    if not path.is_file():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        key, sep, value = line.partition("=")
+        if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key.strip()):
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        os.environ.setdefault(key.strip(), value)
+
+
+def safe_slug(value: str, fallback: str = "product") -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")
+    return slug[:80].strip("-") or fallback
+
+
+def clean_text(value: Any, limit: int = 240) -> str:
+    if not isinstance(value, str):
+        return ""
+    value = re.sub(r"\s+", " ", value).strip()
+    return value[:limit]
+
+
+def caption_price(caption: str) -> int | None:
+    for line in caption.splitlines():
+        matches = list(PRICE_PATTERN.finditer(line))
+        for match in matches:
+            amount = int(match.group(1).replace(",", ""))
+            if amount > 0:
+                return amount
+    return None
+
+
+def image_extension(data: bytes) -> str | None:
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def readable_images(post: dict[str, Any], source: Path) -> list[tuple[Path, bytes, str]]:
+    files = post.get("files", [])
+    if not isinstance(files, list):
+        return []
+    found: list[tuple[Path, bytes, str]] = []
+    for item in files:
+        if not isinstance(item, str):
+            continue
+        path = Path(item)
+        if not path.is_absolute():
+            path = source / path
+        elif not path.exists():
+            # Profile manifests may retain absolute paths from before the
+            # downloads folder was moved. Rebase only the suffix after the
+            # current source directory name, then validate it stays in source.
+            try:
+                source_part = path.parts.index(source.name)
+            except ValueError:
+                continue
+            path = source.joinpath(*path.parts[source_part + 1 :])
+        try:
+            resolved = path.resolve(strict=True)
+            if not resolved.is_relative_to(source) or not resolved.is_file():
+                continue
+            if resolved.stat().st_size > MAX_IMAGE_BYTES:
+                continue
+            data = resolved.read_bytes()
+        except OSError:
+            continue
+        extension = image_extension(data)
+        if extension is not None:
+            found.append((resolved, data, extension))
+    return found
+
+
+def post_record(post: Any, index: int, source: Path) -> dict[str, Any]:
+    if not isinstance(post, dict):
+        post = {}
+    caption = post.get("caption") if isinstance(post.get("caption"), str) else ""
+    post_id = clean_text(str(post.get("pk") or post.get("id") or f"post-{index + 1}"), 100)
+    shortcode = clean_text(str(post.get("shortcode") or post_id), 80)
+    images = readable_images(post, source)
+    return {
+        "id": post_id,
+        "shortcode": shortcode,
+        "caption": caption,
+        "price": caption_price(caption),
+        "media_type": post.get("media_type"),
+        "images": images,
+    }
+
+
+def redact_caption(caption: str) -> str:
+    return EMAIL.sub("[email removed]", PHONE.sub("[phone removed]", caption))[:3_500]
+
+
+def deterministic_interpretation(record: dict[str, Any]) -> dict[str, Any]:
+    """Used only for --dry-run diagnostics; it never produces an import ZIP."""
+    caption = record["caption"]
+    match = PRODUCT_HINTS.search(caption)
+    return {
+        "id": record["id"],
+        "is_product": match is not None,
+        "group_key": safe_slug(match.group(0)) if match else "",
+        "name": clean_text(caption.splitlines()[0] if caption else ""),
+        "category": "Hoodies & Sweatshirts" if match and re.search(r"(?i)hoodie|sweatshirt", caption) else "Clothing",
+        "description": "",
+        "colors": [],
+        "sizes": [],
+        "confidence": None,
+        "evidence": [],
+        "interpretation_mode": "dry-run hint only; use LLM curation before import",
+    }
+
+
+def model_request_url(base_url: str) -> str:
+    base = base_url.strip().rstrip("/")
+    if base.endswith("/chat/completions"):
+        return base
+    if not base.endswith("/v1"):
+        base += "/v1"
+    return base + "/chat/completions"
+
+
+def parse_reset_seconds(value: str | None) -> float | None:
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    parts = re.findall(r"(\d+(?:\.\d+)?)(ms|h|m|s)", value.strip().lower())
+    if not parts:
+        return None
+    factors = {"h": 3_600, "m": 60, "s": 1, "ms": 0.001}
+    return sum(float(amount) * factors[unit] for amount, unit in parts)
+
+
+def header_integer(headers: Any, name: str) -> int | None:
+    try:
+        value = headers.get(name)
+        return int(value) if value is not None else None
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+class ModelRotator:
+    def __init__(self, models: list[str], base_url: str, api_key: str, delay: float, retries: int):
+        self.models = models
+        self.url = model_request_url(base_url)
+        self.api_key = api_key
+        self.delay = delay
+        self.retries = retries
+        self.call_count = 0
+        self.next_call_at = 0.0
+        self.next_model_index = 0
+        self.quotas: dict[str, dict[str, Any]] = {model: {} for model in models}
+
+    def _record_rate_limits(self, model: str, headers: Any, usage: dict[str, Any] | None = None) -> None:
+        quota = self.quotas[model]
+        now = time.monotonic()
+        header_fields = {
+            "limit_requests": "x-ratelimit-limit-requests",
+            "remaining_requests": "x-ratelimit-remaining-requests",
+            "limit_tokens": "x-ratelimit-limit-tokens",
+            "remaining_tokens": "x-ratelimit-remaining-tokens",
+        }
+        for field, header_name in header_fields.items():
+            value = header_integer(headers, header_name)
+            if value is not None:
+                quota[field] = value
+        for kind, header_name in (("requests", "x-ratelimit-reset-requests"), ("tokens", "x-ratelimit-reset-tokens")):
+            seconds = parse_reset_seconds(headers.get(header_name)) if hasattr(headers, "get") else None
+            if seconds is not None:
+                quota[f"reset_{kind}_seconds"] = seconds
+                quota[f"reset_{kind}_at"] = now + seconds
+        if usage:
+            total = usage.get("total_tokens")
+            if isinstance(total, int) and not isinstance(total, bool):
+                quota["tokens_used"] = quota.get("tokens_used", 0) + total
+            quota["calls"] = quota.get("calls", 0) + 1
+
+    def _choose_model(self, prompt: str) -> str:
+        estimated_tokens = (len(prompt) + len(SYSTEM_PROMPT) + 3) // 4 + 256
+        while True:
+            now = time.monotonic()
+            blocked_until: list[float] = []
+            all_daily_limited = True
+            for offset in range(len(self.models)):
+                index = (self.next_model_index + offset) % len(self.models)
+                model = self.models[index]
+                quota = self.quotas[model]
+                remaining_requests = quota.get("remaining_requests")
+                request_reset = quota.get("reset_requests_at")
+                if remaining_requests == 0:
+                    if request_reset and request_reset > now:
+                        blocked_until.append(request_reset)
+                    continue
+                if remaining_requests != 0:
+                    all_daily_limited = False
+                remaining_tokens = quota.get("remaining_tokens")
+                token_reset = quota.get("reset_tokens_at")
+                if remaining_tokens is not None and remaining_tokens < estimated_tokens:
+                    if token_reset and token_reset > now:
+                        blocked_until.append(token_reset)
+                    continue
+                ready_at = quota.get("retry_at", 0.0)
+                if ready_at > now:
+                    blocked_until.append(ready_at)
+                    continue
+                self.next_model_index = (index + 1) % len(self.models)
+                return model
+
+            if all_daily_limited:
+                near_resets = [instant for instant in blocked_until if instant > now and instant - now <= 120]
+                if near_resets:
+                    wait = min(near_resets) - now
+                    print(f"All configured models are at their daily request limit; waiting {wait:.1f}s for the earliest reset.")
+                    time.sleep(wait)
+                    continue
+                raise RuntimeError("All configured models report no daily requests remaining; check Groq usage and reset times.")
+            future = [instant for instant in blocked_until if instant > now]
+            if not future:
+                raise RuntimeError("Configured models report insufficient quota for this batch, and no reset time was provided.")
+            wait = min(future) - now
+            print(f"Rate limits are low across configured models; waiting {wait:.1f}s for the earliest reset.")
+            time.sleep(wait)
+
+    def print_rate_limit_summary(self) -> None:
+        summaries = []
+        for model, quota in self.quotas.items():
+            if not quota:
+                continue
+            parts = []
+            if "remaining_requests" in quota:
+                label = "requests/day"
+                limit = quota.get("limit_requests")
+                parts.append(f"{quota['remaining_requests']}/{limit} {label} remaining" if limit else f"{quota['remaining_requests']} {label} remaining")
+            if "remaining_tokens" in quota:
+                limit = quota.get("limit_tokens")
+                parts.append(f"{quota['remaining_tokens']}/{limit} tokens/min remaining" if limit else f"{quota['remaining_tokens']} tokens/min remaining")
+            if quota.get("calls"):
+                parts.append(f"{quota.get('tokens_used', 0)} tokens used in {quota['calls']} response(s)")
+            if parts:
+                summaries.append(f"{model}: " + ", ".join(parts))
+        if summaries:
+            print("Groq rate-limit status (latest response per model):")
+            for summary in summaries:
+                print(f"  {summary}")
+
+    def complete(self, prompt: str) -> dict[str, Any]:
+        last_error: Exception | None = None
+        attempts_made = 0
+        for attempt in range(self.retries + 1):
+            attempts_made += 1
+            model = self._choose_model(prompt)
+            self.call_count += 1
+            wait = self.next_call_at - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+            body = json.dumps({
+                "model": model,
+                "temperature": 1,
+                "max_completion_tokens": 4096,
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt},
+                ],
+            }).encode("utf-8")
+            headers = {
+                "Content-Type": "application/json",
+                "User-Agent": "InstagramProfileCatalogueImporter/1.0",
+            }
+            if self.api_key:
+                headers["Authorization"] = f"Bearer {self.api_key}"
+            request = urllib.request.Request(self.url, data=body, headers=headers, method="POST")
+            self.next_call_at = time.monotonic() + self.delay
+            try:
+                with urllib.request.urlopen(request, timeout=180) as response:
+                    self._record_rate_limits(model, response.headers)
+                    raw = json.loads(response.read().decode("utf-8"))
+                content = raw["choices"][0]["message"]["content"]
+                if isinstance(content, list):
+                    content = "".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
+                if not isinstance(content, str):
+                    raise ValueError("model response content was not text")
+                content = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", content.strip(), flags=re.I)
+                parsed = json.loads(content)
+                if not isinstance(parsed, dict) or not isinstance(parsed.get("items"), list):
+                    raise ValueError("model response must contain an items array")
+                self._record_rate_limits(model, {}, raw.get("usage") if isinstance(raw.get("usage"), dict) else None)
+                print(f"Interpreted batch with model {model}.")
+                return parsed
+            except urllib.error.HTTPError as error:
+                self._record_rate_limits(model, error.headers)
+                try:
+                    detail = error.read(1_200).decode("utf-8", "replace").strip()
+                except OSError:
+                    detail = ""
+                last_error = RuntimeError(f"HTTP {error.code}" + (f": {detail}" if detail else ""))
+                if error.code not in {408, 409, 429, 500, 502, 503, 504} or attempt == self.retries:
+                    break
+                retry_after = error.headers.get("Retry-After")
+                retry_seconds = parse_reset_seconds(retry_after)
+                if retry_seconds is not None:
+                    self.quotas[model]["retry_at"] = time.monotonic() + retry_seconds
+            except (urllib.error.URLError, TimeoutError, ValueError, KeyError, IndexError, TypeError) as error:
+                last_error = error
+                if attempt == self.retries:
+                    break
+        raise RuntimeError(f"LLM request failed after {attempts_made} attempt(s): {last_error}")
+
+
+SYSTEM_PROMPT = """You are a careful product-catalogue assistant. Interpret the supplied Instagram captions only.
+Return one JSON object: {"items":[...]} with exactly one item for every supplied post. Copy every id exactly as a JSON string; IDs are identifiers, never numbers. Do not omit any post, including non-products. Each item must contain:
+id, is_product (boolean), group_key (short stable lowercase slug shared by posts for the same actual product),
+name, category, description, colors (array), sizes (array), confidence (0..1), evidence (array of exact caption quotes).
+Choose a concise, useful product category based on the post; do not assume a particular brand or country.
+Exclude support/contact-only posts as products. Group color-specific posts for the same item together.
+Use only facts supported by captions. Do not add prices, costs, discounts, materials, sizes, or stock. Never return a price field.
+List a color or size only when it is explicitly supported by caption evidence. Preserve material weights and other stated facts accurately.
+Keep descriptions concise. Quote evidence exactly. Return valid JSON only."""
+
+
+def interpret_batches(records: list[dict[str, Any]], rotator: ModelRotator, chunk_size: int) -> dict[str, dict[str, Any]]:
+    results: dict[str, dict[str, Any]] = {}
+    for start in range(0, len(records), chunk_size):
+        chunk = records[start : start + chunk_size]
+        payload = [{
+            "id": r["id"],
+            "caption": redact_caption(r["caption"]),
+            "image_count": len(r["images"]),
+            "has_product_image": bool(r["images"]),
+        } for r in chunk]
+        response = rotator.complete(json.dumps({"items": payload}, ensure_ascii=False))
+        requested = {item["id"] for item in payload}
+        for item in response["items"]:
+            if not isinstance(item, dict):
+                continue
+            response_id = item.get("id")
+            if isinstance(response_id, (str, int)) and not isinstance(response_id, bool):
+                response_id = str(response_id)
+            if response_id not in requested:
+                continue
+            normalized = validate_interpretation(item)
+            results[response_id] = normalized
+        missing = requested - results.keys()
+        if missing:
+            raise RuntimeError(f"LLM omitted post ids from a batch: {', '.join(sorted(missing))}")
+    return results
+
+
+def validate_interpretation(item: dict[str, Any]) -> dict[str, Any]:
+    category = clean_text(item.get("category"), 60) or "Uncategorized"
+    colors = [clean_text(x, 40) for x in item.get("colors", []) if isinstance(x, str)] if isinstance(item.get("colors"), list) else []
+    sizes = [clean_text(x, 30).upper() for x in item.get("sizes", []) if isinstance(x, str)] if isinstance(item.get("sizes"), list) else []
+    evidence = [clean_text(x, 240) for x in item.get("evidence", []) if isinstance(x, str)] if isinstance(item.get("evidence"), list) else []
+    confidence = item.get("confidence")
+    if not isinstance(confidence, (int, float)) or isinstance(confidence, bool):
+        confidence = 0.0
+    return {
+        "is_product": item.get("is_product") is True,
+        "group_key": safe_slug(clean_text(item.get("group_key"), 100)),
+        "name": clean_text(item.get("name"), 120),
+        "category": category,
+        "description": clean_text(item.get("description"), 1_500),
+        "colors": list(dict.fromkeys(colors)),
+        "sizes": list(dict.fromkeys(s for s in sizes if s in SIZE_ORDER)),
+        "confidence": min(1.0, max(0.0, float(confidence))),
+        "evidence": evidence,
+    }
+
+
+def validate_evidence(item: dict[str, Any], caption: str) -> list[str]:
+    lower = caption.casefold()
+    return [quote for quote in item["evidence"] if quote and quote.casefold() not in lower]
+
+
+def build_curation(records: list[dict[str, Any]], interpretations: dict[str, dict[str, Any]], brand: str) -> dict[str, Any]:
+    entries: list[dict[str, Any]] = []
+    for record in records:
+        suggestion = interpretations[record["id"]]
+        bad_evidence = validate_evidence(suggestion, record["caption"])
+        is_product = suggestion["is_product"] and not bad_evidence
+        price = record["price"]
+        price_source = "caption" if price is not None else "default NPR 1,000"
+        if is_product and price is None:
+            price = DEFAULT_PRICE
+        blockers: list[str] = []
+        if not is_product:
+            blockers.append("not_confirmed_as_product")
+        if not record["images"]:
+            blockers.append("no_local_product_image")
+        if bad_evidence:
+            blockers.append("model_evidence_not_found_in_caption")
+        if is_product and not suggestion["name"]:
+            blockers.append("missing_product_name")
+        entries.append({
+            "id": record["id"],
+            "shortcode": record["shortcode"],
+            "is_product": is_product,
+            "group_key": suggestion["group_key"],
+            "name": suggestion["name"],
+            "category": suggestion["category"],
+            "description": suggestion["description"],
+            "colors": suggestion["colors"],
+            "sizes": suggestion["sizes"],
+            "confidence": suggestion["confidence"],
+            "evidence": suggestion["evidence"],
+            "evidence_errors": bad_evidence,
+            "price_npr": price,
+            "price_source": price_source if is_product else None,
+            "stock": DEFAULT_STOCK,
+            "status": "draft",
+            "review_status": "needs_owner_review",
+            "blockers": blockers,
+            "source_caption": record["caption"],
+            "source_images": [str(path) for path, _, _ in record["images"]],
+        })
+    return {"schemaVersion": 1, "brand": brand, "posts": entries}
+
+
+def grouped_products(curation: dict[str, Any]) -> list[dict[str, Any]]:
+    groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for item in curation["posts"]:
+        if item["is_product"] and not item["blockers"]:
+            groups[item["group_key"] or safe_slug(item["name"])].append(item)
+    products: list[dict[str, Any]] = []
+    for key, posts in sorted(groups.items()):
+        explicit_prices = {post["price_npr"] for post in posts if post["price_source"] == "caption"}
+        if len(explicit_prices) > 1:
+            for post in posts:
+                post["blockers"].append("conflicting_explicit_prices_in_product_group")
+            continue
+        price = next(iter(explicit_prices), DEFAULT_PRICE)
+        colors = list(dict.fromkeys(color for post in posts for color in post["colors"]))
+        sizes = list(dict.fromkeys(size for post in posts for size in post["sizes"]))
+        images = list(dict.fromkeys(path for post in posts for path in post["source_images"]))
+        descriptions = list(dict.fromkeys(post["description"] for post in posts if post["description"]))
+        products.append({
+            "group_key": key,
+            "name": posts[0]["name"],
+            "category": posts[0]["category"],
+            "description": "\n".join(descriptions) or f"Product details based on the original {curation['brand']} Instagram posts.",
+            "colors": colors,
+            "sizes": sizes,
+            "price_npr": price,
+            "price_source": "caption" if explicit_prices else "default NPR 1,000",
+            "stock": DEFAULT_STOCK,
+            "status": "draft",
+            "posts": posts,
+            "images": images,
+        })
+    return products
+
+
+def markdown_for(product: dict[str, Any], sku: str, brand_slug: str) -> str:
+    colors = product["colors"] or [""]
+    sizes = product["sizes"] or [""]
+    headings = (["Colour"] if product["colors"] else []) + (["Size"] if product["sizes"] else []) + ["Stock", "SKU"]
+    rows = [f"| {' | '.join(headings)} |", f"| {' | '.join('---' for _ in headings)} |"]
+    for index, (color, size) in enumerate(((c, s) for c in colors for s in sizes), start=1):
+        cells = ([color] if product["colors"] else []) + ([size] if product["sizes"] else []) + [str(DEFAULT_STOCK), f"{sku}-V{index:02d}"]
+        rows.append(f"| {' | '.join(cells)} |")
+    description = product["description"].replace("|", "\\|")
+    price_note = "\n\nPrice note: NPR 1,000 is the configured default; confirm the final price before publishing." if product["price_source"] != "caption" else ""
+    return "\n".join([
+        "# Name", product["name"],
+        "", "## Price", str(product["price_npr"]),
+        "", "## Description", description + price_note,
+        "", "## Tags", f"instagram, {brand_slug}, review-before-publish",
+        "", "## Sku", sku,
+        "", "## Status", "Draft",
+        "", "## Variants", *rows, "",
+    ])
+
+
+def write_zip(products: list[dict[str, Any]], output: Path, brand_slug: str) -> int:
+    output.parent.mkdir(parents=True, exist_ok=True)
+    count = 0
+    total_bytes = 0
+    with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+        for product in products:
+            folder = f"{safe_slug(product['category'])}/{safe_slug(product['name'])}-{product['group_key']}"
+            sku = brand_slug[:8].upper() + "-IG-" + safe_slug(product["group_key"]).upper()[:24]
+            details = markdown_for(product, sku, brand_slug).encode("utf-8")
+            archive.writestr(f"{folder}/details.md", details)
+            count += 1
+            total_bytes += len(details)
+            for index, path_text in enumerate(product["images"]):
+                path = Path(path_text)
+                data = path.read_bytes()
+                ext = image_extension(data)
+                if ext is None or len(data) > MAX_IMAGE_BYTES:
+                    continue
+                role = "primary" if index == 0 else f"gallery{index}"
+                archive.writestr(f"{folder}/{role}.{ext}", data)
+                count += 1
+                total_bytes += len(data)
+            if count > MAX_FILES or total_bytes > 2 * 1024 * 1024 * 1024:
+                raise ValueError("Generated ZIP exceeds catalogue importer entry or expanded-size limits")
+    if output.stat().st_size > MAX_ZIP_BYTES:
+        output.unlink(missing_ok=True)
+        raise ValueError("Generated ZIP exceeds the catalogue importer 500 MB limit")
+    return count
+
+
+def find_profile(source: Path, requested: str | None) -> tuple[Path, dict[str, Any]]:
+    if requested:
+        path = Path(requested).expanduser()
+        if not path.is_absolute():
+            path = source / path
+        candidates = [path]
+    else:
+        candidates = []
+        for path in sorted(source.glob("*.json")):
+            try:
+                value = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if isinstance(value, dict) and isinstance(value.get("profile"), dict) and isinstance(value.get("posts"), list):
+                candidates.append(path)
+    valid: list[tuple[Path, dict[str, Any]]] = []
+    for path in candidates:
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise ValueError(f"Cannot read profile JSON {path.name}: {error}") from error
+        if isinstance(value, dict) and isinstance(value.get("profile"), dict) and isinstance(value.get("posts"), list):
+            valid.append((path, value))
+    if not valid:
+        raise ValueError("No Instagram profile manifest with profile metadata and a posts array found. Use --profile to select a JSON manifest.")
+    if len(valid) > 1:
+        names = ", ".join(path.name for path, _ in valid)
+        raise ValueError(f"Found multiple profile manifests ({names}); select one with --profile.")
+    return valid[0]
+
+
+def profile_brand(data: dict[str, Any], path: Path) -> str:
+    profile = data.get("profile")
+    if isinstance(profile, dict):
+        for key in ("full_name", "name", "username"):
+            value = clean_text(profile.get(key), 100)
+            if value:
+                return value
+    return path.stem.removesuffix("_profile").replace("_", " ").replace("-", " ").title()
+
+
+def main() -> int:
+    load_dotenv(SCRIPT_DIR / "instagram-import.env")
+    load_dotenv(WORKSPACE / ".env")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, default=Path(os.getenv("IMPORT_SOURCE", str(DEFAULT_SOURCE))))
+    parser.add_argument("--profile", type=str, default=os.getenv("IMPORT_PROFILE_FILE"), help="profile manifest; auto-detected when exactly one is present")
+    parser.add_argument("--output", type=Path, help="ZIP path (default: <source>/<profile>-import-ready.zip)")
+    parser.add_argument("--report", type=Path, help="curation JSON path (default: <source>/<profile>-curation.json)")
+    parser.add_argument("--chunk-size", type=int, default=int(os.getenv("LLM_CHUNK_SIZE", "5")))
+    parser.add_argument("--delay", type=float, default=float(os.getenv("LLM_DELAY_SECONDS", "2")))
+    parser.add_argument("--retries", type=int, default=int(os.getenv("LLM_MAX_RETRIES", "3")))
+    parser.add_argument("--dry-run", action="store_true", help="inspect files and price evidence; make no model calls or ZIP")
+    args = parser.parse_args()
+    source = args.source.expanduser().resolve()
+    if args.chunk_size < 1 or args.delay < 0 or args.retries < 0:
+        parser.error("chunk size must be positive; delay and retries cannot be negative")
+    try:
+        profile_path, data = find_profile(source, args.profile)
+        raw_posts = data["posts"]
+        brand = profile_brand(data, profile_path)
+        brand_slug = safe_slug(brand)
+        records = [post_record(post, index, source) for index, post in enumerate(raw_posts)]
+        if args.dry_run:
+            product_hints = sum(deterministic_interpretation(record)["is_product"] for record in records)
+            priced = sum(record["price"] is not None for record in records)
+            with_images = sum(bool(record["images"]) for record in records)
+            print(f"Profile: {brand} ({profile_path.name}). Posts: {len(records)}; product-like caption hints: {product_hints}; explicit prices: {priced}; posts with local images: {with_images}.")
+            print("Dry run: no LLM calls and no import ZIP created.")
+            return 0
+
+        models = [x.strip() for x in os.getenv("LLM_MODELS", "").split(",") if x.strip()]
+        if not models:
+            parser.error("Set LLM_MODELS in the workspace .env (comma-separated models) or use --dry-run")
+        base_url = os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1")
+        api_key = os.getenv("LLM_API_KEY", "")
+        if "groq.com" in base_url and not api_key:
+            parser.error("LLM_API_KEY is required for Groq")
+        rotator = ModelRotator(models, base_url, api_key, args.delay, args.retries)
+        interpretations = interpret_batches(records, rotator, args.chunk_size)
+        rotator.print_rate_limit_summary()
+        curation = build_curation(records, interpretations, brand)
+        products = grouped_products(curation)
+        report = args.report.expanduser().resolve() if args.report else source / f"{brand_slug}-curation.json"
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_text(json.dumps(curation, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        ready = [p for p in products if p["images"]]
+        if not ready:
+            print(f"Saved curation report: {report}")
+            print("No confirmed product groups with usable local photos; no ZIP was created.")
+            return 0
+        output = args.output.expanduser().resolve() if args.output else source / f"{brand_slug}-import-ready.zip"
+        count = write_zip(ready, output, brand_slug)
+        defaults = sum(p["price_source"] != "caption" for p in ready)
+        print(f"Saved curation report: {report}")
+        print(f"Created {output} with {len(ready)} draft products and {count} catalogue files.")
+        print(f"Products using the explicit NPR {DEFAULT_PRICE} default: {defaults}. Stock is 0 pending owner entry.")
+        return 0
+    except (OSError, ValueError, json.JSONDecodeError, zipfile.BadZipFile, RuntimeError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
