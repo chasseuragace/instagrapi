@@ -16,7 +16,11 @@ import urllib.error
 import urllib.request
 import zipfile
 from collections import defaultdict
+from collections.abc import Callable
+from dataclasses import dataclass
+from math import isfinite
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 
@@ -25,7 +29,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_SOURCE = WORKSPACE / "downloads"
 DEFAULT_PRICE = 1_000
 DEFAULT_STOCK = 0
-MAX_IMAGE_BYTES = 12 * 1024 * 1024
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_ZIP_BYTES = 500 * 1024 * 1024
 MAX_FILES = 2_000
 SIZE_ORDER = ["XXS", "XS", "S", "M", "L", "XL", "XXL", "XXXL", "FREE SIZE", "ONE SIZE"]
@@ -37,6 +41,7 @@ PRODUCT_HINTS = re.compile(
 )
 PHONE = re.compile(r"(?<!\w)(?:\+?\d[\d\s().-]{7,}\d)(?!\w)")
 EMAIL = re.compile(r"\b[^\s@]+@[^\s@]+\.[^\s@]+\b")
+Progress = Callable[[str, int | None, int | None], None]
 
 
 def load_dotenv(path: Path) -> None:
@@ -89,11 +94,11 @@ def image_extension(data: bytes) -> str | None:
     return None
 
 
-def readable_images(post: dict[str, Any], source: Path) -> list[tuple[Path, bytes, str]]:
+def readable_images(post: dict[str, Any], source: Path) -> list[Path]:
     files = post.get("files", [])
     if not isinstance(files, list):
         return []
-    found: list[tuple[Path, bytes, str]] = []
+    found = []
     for item in files:
         if not isinstance(item, str):
             continue
@@ -115,12 +120,12 @@ def readable_images(post: dict[str, Any], source: Path) -> list[tuple[Path, byte
                 continue
             if resolved.stat().st_size > MAX_IMAGE_BYTES:
                 continue
-            data = resolved.read_bytes()
+            with resolved.open("rb") as file:
+                extension = image_extension(file.read(12))
         except OSError:
             continue
-        extension = image_extension(data)
         if extension is not None:
-            found.append((resolved, data, extension))
+            found.append(resolved)
     return found
 
 
@@ -177,12 +182,15 @@ def parse_reset_seconds(value: str | None) -> float | None:
     if not value:
         return None
     try:
-        return max(0.0, float(value))
+        seconds = float(value)
+        return max(0.0, seconds) if isfinite(seconds) else None
     except ValueError:
         pass
-    parts = re.findall(r"(\d+(?:\.\d+)?)(ms|h|m|s)", value.strip().lower())
-    if not parts:
+    duration = value.strip().lower()
+    part_pattern = r"(\d+(?:\.\d+)?)(ms|h|m|s)"
+    if not re.fullmatch(f"(?:{part_pattern})+", duration):
         return None
+    parts = re.findall(part_pattern, duration)
     factors = {"h": 3_600, "m": 60, "s": 1, "ms": 0.001}
     return sum(float(amount) * factors[unit] for amount, unit in parts)
 
@@ -196,7 +204,10 @@ def header_integer(headers: Any, name: str) -> int | None:
 
 
 class ModelRotator:
-    def __init__(self, models: list[str], base_url: str, api_key: str, delay: float, retries: int):
+    def __init__(
+        self, models: list[str], base_url: str, api_key: str, delay: float, retries: int,
+        progress: Progress | None = None,
+    ):
         self.models = models
         self.url = model_request_url(base_url)
         self.api_key = api_key
@@ -205,6 +216,7 @@ class ModelRotator:
         self.call_count = 0
         self.next_call_at = 0.0
         self.next_model_index = 0
+        self.progress = progress
         self.quotas: dict[str, dict[str, Any]] = {model: {} for model in models}
 
     def _record_rate_limits(self, model: str, headers: Any, usage: dict[str, Any] | None = None) -> None:
@@ -241,6 +253,11 @@ class ModelRotator:
                 index = (self.next_model_index + offset) % len(self.models)
                 model = self.models[index]
                 quota = self.quotas[model]
+                for kind in ("requests", "tokens"):
+                    reset_at = quota.get(f"reset_{kind}_at")
+                    if reset_at is not None and reset_at <= now:
+                        quota.pop(f"remaining_{kind}", None)
+                        quota.pop(f"reset_{kind}_at", None)
                 remaining_requests = quota.get("remaining_requests")
                 request_reset = quota.get("reset_requests_at")
                 if remaining_requests == 0:
@@ -266,7 +283,7 @@ class ModelRotator:
                 near_resets = [instant for instant in blocked_until if instant > now and instant - now <= 120]
                 if near_resets:
                     wait = min(near_resets) - now
-                    print(f"All configured models are at their daily request limit; waiting {wait:.1f}s for the earliest reset.")
+                    self._report_wait(wait)
                     time.sleep(wait)
                     continue
                 raise RuntimeError("All configured models report no daily requests remaining; check Groq usage and reset times.")
@@ -274,8 +291,15 @@ class ModelRotator:
             if not future:
                 raise RuntimeError("Configured models report insufficient quota for this batch, and no reset time was provided.")
             wait = min(future) - now
-            print(f"Rate limits are low across configured models; waiting {wait:.1f}s for the earliest reset.")
+            self._report_wait(wait)
             time.sleep(wait)
+
+    def _report_wait(self, wait: float) -> None:
+        message = f"Waiting {wait:.1f} seconds for a model rate limit to reset."
+        if self.progress:
+            self.progress(message, None, None)
+        else:
+            print(message)
 
     def print_rate_limit_summary(self) -> None:
         summaries = []
@@ -374,9 +398,16 @@ List a color or size only when it is explicitly supported by caption evidence. P
 Keep descriptions concise. Quote evidence exactly. Return valid JSON only."""
 
 
-def interpret_batches(records: list[dict[str, Any]], rotator: ModelRotator, chunk_size: int) -> dict[str, dict[str, Any]]:
+def interpret_batches(
+    records: list[dict[str, Any]], rotator: ModelRotator, chunk_size: int,
+    progress: Progress | None = None,
+) -> dict[str, dict[str, Any]]:
     results: dict[str, dict[str, Any]] = {}
+    total = (len(records) + chunk_size - 1) // chunk_size
     for start in range(0, len(records), chunk_size):
+        batch = start // chunk_size + 1
+        if progress:
+            progress(f"Curating batch {batch} of {total}…", batch - 1, total)
         chunk = records[start : start + chunk_size]
         payload = [{
             "id": r["id"],
@@ -390,8 +421,9 @@ def interpret_batches(records: list[dict[str, Any]], rotator: ModelRotator, chun
             if not isinstance(item, dict):
                 continue
             response_id = item.get("id")
-            if isinstance(response_id, (str, int)) and not isinstance(response_id, bool):
-                response_id = str(response_id)
+            if not isinstance(response_id, (str, int)) or isinstance(response_id, bool):
+                continue
+            response_id = str(response_id)
             if response_id not in requested:
                 continue
             normalized = validate_interpretation(item)
@@ -467,7 +499,7 @@ def build_curation(records: list[dict[str, Any]], interpretations: dict[str, dic
             "review_status": "needs_owner_review",
             "blockers": blockers,
             "source_caption": record["caption"],
-            "source_images": [str(path) for path, _, _ in record["images"]],
+            "source_images": [str(path) for path in record["images"]],
         })
     return {"schemaVersion": 1, "brand": brand, "posts": entries}
 
@@ -598,9 +630,74 @@ def profile_brand(data: dict[str, Any], path: Path) -> str:
     return path.stem.removesuffix("_profile").replace("_", " ").replace("-", " ").title()
 
 
-def main() -> int:
+@dataclass(frozen=True)
+class CatalogueExport:
+    report: Path
+    output: Path | None
+    products: int = 0
+    files: int = 0
+    default_prices: int = 0
+
+
+def load_curation_env() -> None:
     load_dotenv(SCRIPT_DIR / "instagram-import.env")
     load_dotenv(WORKSPACE / ".env")
+
+
+def curate_export(
+    source: Path,
+    profile_path: Path,
+    data: dict[str, Any],
+    *,
+    chunk_size: int,
+    delay: float,
+    retries: int,
+    output: Path | None = None,
+    report: Path | None = None,
+    progress: Progress | None = None,
+) -> CatalogueExport:
+    if chunk_size < 1 or not isfinite(delay) or delay < 0 or retries < 0:
+        raise ValueError("Chunk size must be positive; delay and retries must be finite and non-negative.")
+    models = [x.strip() for x in os.getenv("LLM_MODELS", "").split(",") if x.strip()]
+    if not models:
+        raise ValueError("Set LLM_MODELS in scripts/instagram-import.env.")
+    base_url = os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1")
+    api_key = os.getenv("LLM_API_KEY", "")
+    if "groq.com" in base_url and not api_key:
+        raise ValueError("Set LLM_API_KEY in scripts/instagram-import.env for Groq.")
+
+    brand = profile_brand(data, profile_path)
+    brand_slug = safe_slug(brand)
+    records = [post_record(post, index, source) for index, post in enumerate(data["posts"])]
+    rotator = ModelRotator(models, base_url, api_key, delay, retries, progress)
+    interpretations = interpret_batches(records, rotator, chunk_size, progress)
+    if progress:
+        progress("Preparing the catalogue files…", None, None)
+    rotator.print_rate_limit_summary()
+    curation = build_curation(records, interpretations, brand)
+    products = grouped_products(curation)
+    report = report or source / f"{brand_slug}-curation.json"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    report.write_text(json.dumps(curation, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    ready = [product for product in products if product["images"]]
+    if not ready:
+        return CatalogueExport(report, None)
+
+    output = output or source / f"{brand_slug}-import-ready.zip"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=output.parent, suffix=".zip.tmp", delete=False) as temporary:
+        staging_path = Path(temporary.name)
+    try:
+        count = write_zip(ready, staging_path, brand_slug)
+        staging_path.replace(output)
+    finally:
+        staging_path.unlink(missing_ok=True)
+    defaults = sum(product["price_source"] != "caption" for product in ready)
+    return CatalogueExport(report, output, len(ready), count, defaults)
+
+
+def main() -> int:
+    load_curation_env()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=Path(os.getenv("IMPORT_SOURCE", str(DEFAULT_SOURCE))))
     parser.add_argument("--profile", type=str, default=os.getenv("IMPORT_PROFILE_FILE"), help="profile manifest; auto-detected when exactly one is present")
@@ -616,11 +713,9 @@ def main() -> int:
         parser.error("chunk size must be positive; delay and retries cannot be negative")
     try:
         profile_path, data = find_profile(source, args.profile)
-        raw_posts = data["posts"]
-        brand = profile_brand(data, profile_path)
-        brand_slug = safe_slug(brand)
-        records = [post_record(post, index, source) for index, post in enumerate(raw_posts)]
         if args.dry_run:
+            brand = profile_brand(data, profile_path)
+            records = [post_record(post, index, source) for index, post in enumerate(data["posts"])]
             product_hints = sum(deterministic_interpretation(record)["is_product"] for record in records)
             priced = sum(record["price"] is not None for record in records)
             with_images = sum(bool(record["images"]) for record in records)
@@ -628,32 +723,18 @@ def main() -> int:
             print("Dry run: no LLM calls and no import ZIP created.")
             return 0
 
-        models = [x.strip() for x in os.getenv("LLM_MODELS", "").split(",") if x.strip()]
-        if not models:
-            parser.error("Set LLM_MODELS in the workspace .env (comma-separated models) or use --dry-run")
-        base_url = os.getenv("LLM_BASE_URL", "https://api.groq.com/openai/v1")
-        api_key = os.getenv("LLM_API_KEY", "")
-        if "groq.com" in base_url and not api_key:
-            parser.error("LLM_API_KEY is required for Groq")
-        rotator = ModelRotator(models, base_url, api_key, args.delay, args.retries)
-        interpretations = interpret_batches(records, rotator, args.chunk_size)
-        rotator.print_rate_limit_summary()
-        curation = build_curation(records, interpretations, brand)
-        products = grouped_products(curation)
-        report = args.report.expanduser().resolve() if args.report else source / f"{brand_slug}-curation.json"
-        report.parent.mkdir(parents=True, exist_ok=True)
-        report.write_text(json.dumps(curation, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        ready = [p for p in products if p["images"]]
-        if not ready:
-            print(f"Saved curation report: {report}")
+        export = curate_export(
+            source, profile_path, data,
+            chunk_size=args.chunk_size, delay=args.delay, retries=args.retries,
+            output=args.output.expanduser().resolve() if args.output else None,
+            report=args.report.expanduser().resolve() if args.report else None,
+        )
+        print(f"Saved curation report: {export.report}")
+        if export.output is None:
             print("No confirmed product groups with usable local photos; no ZIP was created.")
             return 0
-        output = args.output.expanduser().resolve() if args.output else source / f"{brand_slug}-import-ready.zip"
-        count = write_zip(ready, output, brand_slug)
-        defaults = sum(p["price_source"] != "caption" for p in ready)
-        print(f"Saved curation report: {report}")
-        print(f"Created {output} with {len(ready)} draft products and {count} catalogue files.")
-        print(f"Products using the explicit NPR {DEFAULT_PRICE} default: {defaults}. Stock is 0 pending owner entry.")
+        print(f"Created {export.output} with {export.products} draft products and {export.files} catalogue files.")
+        print(f"Products using the explicit NPR {DEFAULT_PRICE} default: {export.default_prices}. Stock is 0 pending owner entry.")
         return 0
     except (OSError, ValueError, json.JSONDecodeError, zipfile.BadZipFile, RuntimeError) as error:
         parser.error(str(error))

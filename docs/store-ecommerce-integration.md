@@ -28,6 +28,42 @@ categories, product records, inventory, and publication.
 Run commands from this repository, which lives beside `admin/` and
 `storefront/` in the `store-ecommerce/` workspace.
 
+### Use the local browser app
+
+Set up the Python environment and install the app dependencies once. If the
+repository was moved, rerun the install to update the editable checkout path.
+
+```sh
+uv venv --python 3.11 .venv   # only if .venv does not already exist
+uv pip install --python .venv/bin/python -e . -r local_catalogue_ui/requirements.txt
+./run_scraper_ui.sh
+```
+
+Open [the local app](http://127.0.0.1:8765/) in a browser on the Mac running the
+launcher. Set `SCRAPER_UI_PORT` before launching if that port is in use. The
+launcher checks the Python dependencies and model configuration. The model key
+and names come from the ignored `scripts/instagram-import.env` or process
+environment. Instagram uses the saved `ig_settings.json` in this repository,
+or the local path passed in `IG_SESSION_FILE`.
+
+Paste an Instagram profile URL and use **Collect profile**, **Fetch posts**,
+then **Generate ZIP**. The browser shows progress and keeps the current job when
+you refresh the tab. Use **Show in Finder** to select the ZIP. Job state is kept
+while the launcher is running. The exports stay under `downloads/ui/` after
+you quit the app. If the saved Instagram session needs refreshing, the app shows
+terminal commands for username and password, with a separate command for a
+two-factor sign-in. See [the implementation plan](local-scraper-ui-plan.md) for
+server boundaries and acceptance checks.
+
+To run the local UI regression tests with controlled Instagram and model responses:
+
+```sh
+uv pip install --python .venv/bin/python -e . -r local_catalogue_ui/requirements-test.txt
+.venv/bin/python -m unittest local_catalogue_ui.tests
+```
+
+### Use the existing command-line scripts
+
 1. Use the local `instagrapi` setup and an authorized Instagram session to
    download the chosen profile's posts and media. The downloader writes a JSON
    manifest and media files under `downloads/`.
@@ -66,6 +102,10 @@ Run commands from this repository, which lives beside `admin/` and
   labels it for owner review.
 - Exported products are Draft with stock 0. The ZIP is a starting point for
   review and must pass the Admin import validation before use in the store.
+- The post count controls how many recent posts the scraper examines. The ZIP
+  contains one draft per qualifying product group, so several posts about one
+  item can produce one draft. The curation report shows which posts were
+  excluded and why. There is no exact product count setting.
 - Model calls are batched, rate limited, and rotated across the configured
   models. When returned by the provider, rate-limit headers guide model
   selection and reset waits.

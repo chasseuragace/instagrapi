@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Instagram catalogue</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="page-header">
+      <h1>Instagram catalogue</h1>
+      <p>Prepare an importable catalogue ZIP from your Instagram profile.</p>
+    </header>
+
+    <section aria-labelledby="profile-title">
+      <h2 id="profile-title">Profile</h2>
+      <form id="profile-form">
+        <label for="profile-url">Instagram profile URL</label>
+        <div class="actions">
+          <input id="profile-url" name="url" type="url" required maxlength="1024"
+                 placeholder="https://www.instagram.com/yourstore/" autocomplete="url">
+          <button type="submit">Collect profile</button>
+        </div>
+      </form>
+      <div class="profile" id="profile-card" hidden>
+        <img id="profile-photo" width="52" height="52" alt="" hidden>
+        <div>
+          <strong id="profile-name"></strong>
+          <p id="profile-handle"></p>
+          <p class="bio" id="profile-bio"></p>
+        </div>
+      </div>
+    </section>
+
+    <section aria-labelledby="posts-title">
+      <h2 id="posts-title">Recent posts</h2>
+      <form id="posts-form">
+        <fieldset id="posts-options" disabled>
+          <div class="download-options">
+            <div>
+              <label for="post-count">Number of posts</label>
+              <input id="post-count" type="number" min="1" max="{{ max_posts }}" value="10" required>
+            </div>
+            <label class="checkbox"><input id="include-videos" type="checkbox"> Fetch videos</label>
+          </div>
+          <button type="submit">Fetch posts</button>
+        </fieldset>
+      </form>
+      <p id="posts-summary" class="summary" hidden></p>
+    </section>
+
+    <section aria-labelledby="zip-title">
+      <h2 id="zip-title">Catalogue ZIP</h2>
+      <p>Generating the ZIP sends caption text and basic post metadata to your configured model provider. Photos stay on this Mac.</p>
+      <button id="generate" type="button" disabled>Generate ZIP</button>
+      <div id="catalogue-result" class="result" hidden>
+        <p id="catalogue-summary"></p>
+        <button id="zip-path" class="text-button path-button" type="button" aria-label="Show ZIP in Finder" hidden></button>
+        <div class="result-actions">
+          <button id="reveal" class="secondary" type="button" hidden>Show in Finder</button>
+          <a id="report">Download curation report</a>
+        </div>
+      </div>
+    </section>
+
+    <aside class="activity" aria-label="Job progress" id="activity" hidden>
+      <p id="status" role="status"></p>
+      <progress id="progress" aria-label="Job progress" hidden></progress>
+      <p id="error" role="alert" hidden></p>
+      <div id="login-help" hidden>
+        <p>Run the command from the scraper repository. The terminal prompts for your Instagram credentials.</p>
+        <p>Username and password</p>
+        <pre><code id="login-command"></code></pre>
+        <p>Username, password, and two-factor code</p>
+        <pre><code id="login-2fa-command"></code></pre>
+        <p>Then try the same step again.</p>
+      </div>
+    </aside>
+  </main>
+</body>
+</html>
