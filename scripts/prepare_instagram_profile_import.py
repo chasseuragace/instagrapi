@@ -456,8 +456,11 @@ def validate_interpretation(item: dict[str, Any]) -> dict[str, Any]:
 
 
 def validate_evidence(item: dict[str, Any], caption: str) -> list[str]:
-    lower = caption.casefold()
-    return [quote for quote in item["evidence"] if quote and quote.casefold() not in lower]
+    normalized_caption = " ".join(caption.casefold().split())
+    return [
+        quote for quote in item["evidence"]
+        if " ".join(quote.casefold().split()) not in normalized_caption
+    ]
 
 
 def build_curation(records: list[dict[str, Any]], interpretations: dict[str, dict[str, Any]], brand: str) -> dict[str, Any]:
@@ -504,11 +507,36 @@ def build_curation(records: list[dict[str, Any]], interpretations: dict[str, dic
     return {"schemaVersion": 1, "brand": brand, "posts": entries}
 
 
+def merge_branded_group_aliases(groups: dict[str, list[dict[str, Any]]], brand: str) -> None:
+    brand_slug = safe_slug(brand, fallback="")
+    if not brand_slug:
+        return
+    prefixes = [f"{brand_slug}-"]
+    letters = brand_slug.split("-")
+    if len(letters) > 1 and all(len(letter) == 1 for letter in letters):
+        prefixes.append("".join(letters) + "-")
+
+    for key in sorted(groups):
+        for prefix in prefixes:
+            base = key.removeprefix(prefix)
+            if base == key or base not in groups:
+                continue
+            categories = {post["category"].casefold() for post in groups[key] + groups[base]}
+            if len(categories) != 1:
+                continue
+            for post in groups.pop(key):
+                post.setdefault("model_group_key", post["group_key"])
+                post["group_key"] = base
+                groups[base].append(post)
+            break
+
+
 def grouped_products(curation: dict[str, Any]) -> list[dict[str, Any]]:
     groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for item in curation["posts"]:
         if item["is_product"] and not item["blockers"]:
             groups[item["group_key"] or safe_slug(item["name"])].append(item)
+    merge_branded_group_aliases(groups, curation["brand"])
     products: list[dict[str, Any]] = []
     for key, posts in sorted(groups.items()):
         explicit_prices = {post["price_npr"] for post in posts if post["price_source"] == "caption"}
@@ -517,7 +545,10 @@ def grouped_products(curation: dict[str, Any]) -> list[dict[str, Any]]:
                 post["blockers"].append("conflicting_explicit_prices_in_product_group")
             continue
         price = next(iter(explicit_prices), DEFAULT_PRICE)
-        colors = list(dict.fromkeys(color for post in posts for color in post["colors"]))
+        colors: dict[str, str] = {}
+        for post in posts:
+            for color in post["colors"]:
+                colors.setdefault(color.casefold(), color)
         sizes = list(dict.fromkeys(size for post in posts for size in post["sizes"]))
         images = list(dict.fromkeys(path for post in posts for path in post["source_images"]))
         descriptions = list(dict.fromkeys(post["description"] for post in posts if post["description"]))
@@ -526,7 +557,7 @@ def grouped_products(curation: dict[str, Any]) -> list[dict[str, Any]]:
             "name": posts[0]["name"],
             "category": posts[0]["category"],
             "description": "\n".join(descriptions) or f"Product details based on the original {curation['brand']} Instagram posts.",
-            "colors": colors,
+            "colors": list(colors.values()),
             "sizes": sizes,
             "price_npr": price,
             "price_source": "caption" if explicit_prices else "default NPR 1,000",

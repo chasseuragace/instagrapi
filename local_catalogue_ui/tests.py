@@ -14,7 +14,7 @@ from fastapi.testclient import TestClient
 
 from instagrapi.exceptions import LoginRequired
 from local_catalogue_ui.app import FINDER_REVEAL_SCRIPT, create_app
-from scripts.prepare_instagram_profile_import import ModelRotator
+from scripts.prepare_instagram_profile_import import ModelRotator, grouped_products, validate_evidence
 
 
 ORIGIN = {"Origin": "http://127.0.0.1"}
@@ -75,6 +75,40 @@ def model_response(prompt):
         }
         for item in payload["items"]
     ]}
+
+
+class CaptionEvidenceTest(unittest.TestCase):
+    def test_multiline_caption_accepts_equivalent_whitespace(self):
+        caption = "Available Colors:\r\nDark Grey\n\nNavy Blue\tBlack\u00a0Olive Green\nRoyal Blue"
+        evidence = [
+            "available colors: Dark Grey Navy Blue Black Olive Green Royal Blue",
+            "Available Colors: Dark Grey Navy Blue Black Olive Green Red",
+        ]
+        self.assertEqual(validate_evidence({"evidence": evidence}, caption), [evidence[1]])
+
+
+class ProductGroupingTest(unittest.TestCase):
+    def test_optional_brand_prefix_and_color_case_do_not_create_duplicates(self):
+        def post(key, name, colors, image, category="Jacket"):
+            return {
+                "group_key": key, "name": name, "category": category,
+                "is_product": True, "blockers": [], "price_source": "default",
+                "colors": colors, "sizes": [], "source_images": [image], "description": "",
+            }
+
+        plain = post("stormlite-jacket", "Stormlite Jacket", ["Royal Blue", "Red"], "blue.jpg")
+        branded = post("shey-stormlite-jacket", "Stormlite Jacket (RED)", ["RED"], "red.jpg")
+        sherpa = post("shey-sherpa-jacket", "SHEY Sherpa Jacket", [], "sherpa.jpg")
+        other = post("shey-fleece", "Fleece Jacket", [], "outerwear.jpg")
+        different_category = post("fleece", "Fleece Blanket", [], "blanket.jpg", category="Home")
+        products = grouped_products({"brand": "S H E Y", "posts": [branded, plain, sherpa, other, different_category]})
+
+        self.assertEqual(len(products), 4)
+        stormlite = next(product for product in products if product["group_key"] == "stormlite-jacket")
+        self.assertEqual(stormlite["name"], "Stormlite Jacket")
+        self.assertEqual(stormlite["colors"], ["Royal Blue", "Red"])
+        self.assertEqual(stormlite["images"], ["blue.jpg", "red.jpg"])
+        self.assertEqual(branded["model_group_key"], "shey-stormlite-jacket")
 
 
 class CatalogueUiTest(unittest.TestCase):
