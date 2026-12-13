@@ -31,9 +31,40 @@ suggestions. Keep the last good ZIP available while a replacement is being built
 This matters most for longer exports, where repeating completed work adds
 provider calls and a retry can produce different suggestions.
 
+### Save the input and result of each model call
+
+Keep one local record per attempt inside the job folder. Save the exact
+redacted captions, reference IDs, media counts, category choices, product
+candidates, and instructions that went into the call. Store the model,
+settings, prompt and schema versions, the returned suggestions, and any
+validation errors. Keep the mapping to the original post IDs locally. The
+record excludes API keys, session credentials, and media files. Save it
+before marking a batch complete so a reopened job can explain what happened.
+
+### Retry once for a specific validation error
+
+- If a response is missing posts or returns an invalid field or quote, keep
+  the entries that passed validation. Retry the affected entries once within
+  the run's retry budget, using the same redacted source captions and the
+  specific validation error. Validate the new response before using it.
+- If the product identity, category, or variant remains uncertain, flag it for
+  review. A manual correction updates the reviewed draft and needs no model
+  call. Provider outages and rate limits use the existing retry handling.
+- Consider an optional **Re-evaluate selected posts** action later. It can
+  send the selected redacted captions, the prior suggestion, current options,
+  and a short instruction from the reviewer. Show the response as a proposed
+  change for approval. Build the ZIP from the approved revision.
+
 ## 3. Improve evidence and grouping across batches
 
-Keep exact group matches and brand aliases as the first pass. Show potential
+Try a first pass with a larger model on roughly 20 relevant captions, sized to
+the input token budget. Ask it for a starter category list and candidate
+product groups. Later batches receive those categories and a short list of
+likely product matches with stable IDs. They can select an existing option or
+propose a new one for review. Compare the results against the current workflow
+before using this first pass by default.
+
+When reconciling groups, apply exact matches and known brand aliases first. Show potential
 duplicates with the names, colours, and source quotes side by side. Require an
 explicit choice when the available evidence supports more than one grouping.
 Record the model used for each batch and which quotes support each proposed
@@ -53,6 +84,15 @@ how much Instagram content is inspected. Support colour-specific photos where
 the user can confidently match them. For video-only products, a later option
 could make stills locally and let the user choose a cover frame.
 
+## 5. Select Instagram posts by date and count
+
+Show Instagram's profile post count after profile lookup. When a user chooses
+a date range, list post metadata page by page for that selection, then
+download the chosen media. With a count and dates together, take the latest
+matching posts up to the requested count. With dates only, show the fetch
+limit alongside the results. Count video posts for the selection and show
+video items inside carousels separately when their metadata is available.
+
 ## How to check the first release
 
 - Replay a controlled fixture based on the SHEY case. Two drafts should remain
@@ -62,6 +102,12 @@ could make stills locally and let the user choose a cover frame.
   call, and verify the ZIP in Admin.
 - Simulate a model error halfway through curation, restart the UI, and verify
   that completed batches and user edits remain available.
+- Return a malformed result for one post and verify that only that post is
+  retried with the recorded caption. Keep it in review if the second result
+  still fails validation.
+- Compare the larger first pass with the current batching on small and varied
+  catalogues. Measure missed duplicates, incorrect merges, category consistency,
+  and model calls or tokens per run.
 
 The scraper stays a local preparation tool. Admin remains responsible for
 accepting the archive and publishing the products.
