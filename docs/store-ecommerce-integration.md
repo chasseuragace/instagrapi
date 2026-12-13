@@ -53,7 +53,8 @@ while the launcher is running. The exports stay under `downloads/ui/` after
 you quit the app. If the saved Instagram session needs refreshing, the app shows
 terminal commands for username and password, with a separate command for a
 two-factor sign-in. See [the implementation plan](local-scraper-ui-plan.md) for
-server boundaries and acceptance checks.
+server boundaries and acceptance checks, and [possible enhancements](scraper-enhancements.md)
+for the next improvements to consider.
 
 To run the local UI regression tests with controlled Instagram and model responses:
 
