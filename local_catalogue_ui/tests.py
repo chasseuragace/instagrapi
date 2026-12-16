@@ -237,3 +237,51 @@ class CatalogueUiTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class ResumeTests(unittest.TestCase):
+    def test_restore_saved_export(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp) / ("a" * 32)
+            folder.mkdir()
+            (folder / "fixture_profile.json").write_text(json.dumps({
+                "profile": {"username": "fixture", "full_name": "", "biography": "",
+                            "media_count": 1, "profile_pic": None},
+                "posts": [{"pk": "1", "files": [], "caption": "test"}],
+            }))
+            with TestClient(create_app(Path(tmp)), base_url="http://127.0.0.1") as client:
+                self.assertEqual(client.get("/api/saved-jobs").json()[0]["id"], folder.name)
+                self.assertEqual(client.get("/api/jobs/" + folder.name).json()["export"]["posts"], 1)
+
+    def test_checkpoint_reused(self):
+        from scripts.prepare_instagram_profile_import import interpret_batches
+        with TemporaryDirectory() as tmp:
+            rotator = SimpleNamespace(models=["fixture"], url="https://example.invalid")
+            calls = []
+            def complete(prompt):
+                calls.append(prompt)
+                return model_response(prompt)
+            rotator.complete = complete
+            records = [{"id": "789", "caption": "New blue hoodie.", "images": []}]
+            interpret_batches(records, rotator, 1, checkpoint_dir=Path(tmp))
+            interpret_batches(records, rotator, 1, checkpoint_dir=Path(tmp))
+            self.assertEqual(len(calls), 1)
+
+class MissingPostTests(unittest.TestCase):
+    def test_retry_only_missing_and_resume(self):
+        from scripts.prepare_instagram_profile_import import interpret_batches
+        calls = []
+        def complete(prompt):
+            items = json.loads(prompt)["items"]
+            calls.append([i["id"] for i in items])
+            response = model_response(prompt)
+            if len(calls) == 1:
+                response["items"] = response["items"][:1]
+            return response
+        rotator = SimpleNamespace(models=["fixture"], url="https://example.invalid", complete=complete)
+        records = [{"id": str(i), "caption": "Blue hoodie", "images": []} for i in range(2)]
+        with TemporaryDirectory() as tmp:
+            result = interpret_batches(records, rotator, 2, checkpoint_dir=Path(tmp))
+            self.assertEqual(len(result), 2)
+            self.assertEqual(calls, [["0", "1"], ["1"]])
+            interpret_batches(records, rotator, 2, checkpoint_dir=Path(tmp))
+            self.assertEqual(len(calls), 2)

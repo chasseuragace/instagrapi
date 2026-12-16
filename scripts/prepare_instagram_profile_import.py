@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import hashlib
 import os
 import re
 import time
@@ -398,9 +399,29 @@ List a color or size only when it is explicitly supported by caption evidence. P
 Keep descriptions concise. Quote evidence exactly. Return valid JSON only."""
 
 
+class CurationFailure(RuntimeError):
+    """A diagnostic safe to display without provider response content."""
+
+
+def safe_failure(error: Exception) -> str:
+    message = str(error)
+    if "no daily requests remaining" in message:
+        return "All configured models have exhausted their daily request quota."
+    if "insufficient quota" in message:
+        return "Configured models have insufficient token quota."
+    match = re.search(r"HTTP (\d{3})", message)
+    if match:
+        return f"Model provider returned HTTP {match.group(1)}."
+    if "LLM request failed after" in message:
+        attempts = re.search(r"after (\d+) attempt", message)
+        return f"Model request failed after {attempts.group(1) if attempts else 'multiple'} attempt(s)."
+    return f"Model processing failed ({type(error).__name__})."
+
+
 def interpret_batches(
     records: list[dict[str, Any]], rotator: ModelRotator, chunk_size: int,
     progress: Progress | None = None,
+    checkpoint_dir: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
     results: dict[str, dict[str, Any]] = {}
     total = (len(records) + chunk_size - 1) // chunk_size
@@ -415,22 +436,62 @@ def interpret_batches(
             "image_count": len(r["images"]),
             "has_product_image": bool(r["images"]),
         } for r in chunk]
-        response = rotator.complete(json.dumps({"items": payload}, ensure_ascii=False))
+        prompt = json.dumps({"items": payload}, ensure_ascii=False)
+        # Include all settings affecting suggestions, excluding credentials.
+        fingerprint = hashlib.sha256(json.dumps({
+            "prompt": prompt, "system": SYSTEM_PROMPT, "models": rotator.models,
+            "endpoint": rotator.url, "version": 1,
+        }, sort_keys=True).encode()).hexdigest()
+        checkpoint = checkpoint_dir / f"{fingerprint}.json" if checkpoint_dir else None
         requested = {item["id"] for item in payload}
-        for item in response["items"]:
-            if not isinstance(item, dict):
-                continue
-            response_id = item.get("id")
-            if not isinstance(response_id, (str, int)) or isinstance(response_id, bool):
-                continue
-            response_id = str(response_id)
-            if response_id not in requested:
-                continue
-            normalized = validate_interpretation(item)
-            results[response_id] = normalized
-        missing = requested - results.keys()
+        batch_results: dict[str, dict[str, Any]] = {}
+        if checkpoint and checkpoint.is_file():
+            try:
+                cached = json.loads(checkpoint.read_text(encoding="utf-8"))
+                if isinstance(cached, dict):
+                    batch_results = {k: v for k, v in cached.items() if k in requested and isinstance(v, dict)}
+            except (OSError, ValueError):
+                pass
+        def save_batch() -> None:
+            if not checkpoint:
+                return
+            checkpoint.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=checkpoint.parent, delete=False) as tmp:
+                temporary = Path(tmp.name)
+                json.dump(batch_results, tmp, ensure_ascii=False)
+            try:
+                temporary.replace(checkpoint)
+            finally:
+                temporary.unlink(missing_ok=True)
+
+        # Retry only missing entries once. Save accepted entries before the retry.
+        for attempt in range(2):
+            missing = requested - batch_results.keys()
+            if not missing:
+                break
+            if attempt and progress:
+                progress(f"Retrying {len(missing)} missing post(s) in batch {batch}/{total}…", batch - 1, total)
+            subset = [item for item in payload if item["id"] in missing]
+            try:
+                response = rotator.complete(json.dumps({"items": subset}, ensure_ascii=False))
+            except Exception as error:
+                raise CurationFailure(f"Batch {batch}/{total}: {safe_failure(error)}") from error
+            for item in response["items"]:
+                if not isinstance(item, dict):
+                    continue
+                response_id = item.get("id")
+                if not isinstance(response_id, (str, int)) or isinstance(response_id, bool):
+                    continue
+                response_id = str(response_id)
+                if response_id in missing and response_id not in batch_results:
+                    batch_results[response_id] = validate_interpretation(item)
+            save_batch()
+        missing = requested - batch_results.keys()
         if missing:
-            raise RuntimeError(f"LLM omitted post ids from a batch: {', '.join(sorted(missing))}")
+            raise CurationFailure(f"Batch {batch}/{total}: model omitted {len(missing)} post(s) after a targeted retry. Completed entries were saved.")
+        results.update(batch_results)
+        if progress:
+            progress(f"Completed batch {batch} of {total}.", batch, total)
     return results
 
 
@@ -701,7 +762,7 @@ def curate_export(
     brand_slug = safe_slug(brand)
     records = [post_record(post, index, source) for index, post in enumerate(data["posts"])]
     rotator = ModelRotator(models, base_url, api_key, delay, retries, progress)
-    interpretations = interpret_batches(records, rotator, chunk_size, progress)
+    interpretations = interpret_batches(records, rotator, chunk_size, progress, checkpoint_dir=source / ".curation-checkpoints")
     if progress:
         progress("Preparing the catalogue files…", None, None)
     rotator.print_rate_limit_summary()

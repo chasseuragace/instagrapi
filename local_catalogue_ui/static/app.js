@@ -24,6 +24,7 @@ function updateControls() {
   profileForm.querySelector("button").disabled = Boolean(busy);
   $("posts-options").disabled = Boolean(busy || !job?.profile || job?.export);
   $("generate").disabled = Boolean(busy || !job?.export || job?.catalogue);
+  $("resume").disabled = Boolean(busy || !$("saved-jobs").value);
   $("reveal").disabled = Boolean(busy);
   $("zip-path").disabled = Boolean(busy);
 }
@@ -179,3 +180,29 @@ if (savedJob) {
     appMessage(failure.message, true);
   });
 }
+
+const savedJobs = $("saved-jobs");
+$("resume").addEventListener("click", async () => {
+  if (!savedJobs.value || submitting || job?.running) return;
+  submitting = true;
+  updateControls();
+  try {
+    watch(await request(`/api/jobs/${savedJobs.value}`, undefined, "GET"));
+  } catch (failure) {
+    appMessage(failure.message, true);
+  } finally {
+    submitting = false;
+    updateControls();
+  }
+});
+savedJobs.addEventListener("change", () => {
+  $("resume").disabled = !savedJobs.value || submitting || Boolean(job?.running);
+});
+fetch("/api/saved-jobs").then(r => r.json()).then(items => {
+  for (const item of items) {
+    const option = document.createElement("option");
+    option.value = item.id;
+    option.textContent = `@${item.username} · ${item.posts} posts · ${new Date(item.modified * 1000).toLocaleString()}`;
+    savedJobs.append(option);
+  }
+}).catch(() => {});

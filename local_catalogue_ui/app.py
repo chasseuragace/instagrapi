@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import json
 import os
 import re
 import shlex
@@ -44,6 +45,7 @@ from instagrapi.exceptions import (
     UserNotFound,
 )
 from scripts.prepare_instagram_profile_import import (
+    CurationFailure,
     CatalogueExport,
     curate_export,
     find_profile,
@@ -173,7 +175,7 @@ Work = Callable[[Progress], CollectedProfile | ProfileExport | CatalogueExport]
 
 
 def job_error(error: Exception, stage: str) -> str:
-    if isinstance(error, DisplayError):
+    if isinstance(error, (DisplayError, CurationFailure)):
         return str(error)
     if isinstance(error, SESSION_ERRORS):
         return "Instagram could not use the saved session. Refresh your Instagram session locally and try again."
@@ -203,10 +205,36 @@ class Jobs:
             self.jobs[job_id] = job
             return self.start(job, "profile", "Looking up the profile…", lambda progress: work(job, progress))
 
+    def restore(self, job_id: str) -> Job | None:
+        if not re.fullmatch(r"[0-9a-f]{32}", job_id):
+            return None
+        folder = self.output_dir / job_id
+        if not folder.is_dir() or folder.is_symlink():
+            return None
+        try:
+            manifest, data = find_profile(folder, None)
+            if manifest.parent.resolve() != folder.resolve():
+                return None
+            fields = data["profile"]
+            posts = data["posts"]
+            if not isinstance(fields, dict) or not isinstance(posts, list):
+                return None
+            files = [str(f) for post in posts for f in post.get("files", [])]
+            videos = sum(Path(f).suffix.lower() == ".mp4" for f in files)
+            export = ProfileExport(manifest, len(posts), len(files) - videos, videos, int(data.get("skipped_videos", 0)))
+            job = Job(job_id, folder, profile=CollectedProfile("", fields), export=export,
+                      stage="posts", message="Saved posts restored. Generate ZIP to continue.")
+            return job
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+
     def get(self, job_id: str) -> Job:
         job = self.jobs.get(job_id)
         if job is None:
-            raise HTTPException(404, "This job is no longer available. Collect a profile to start again.")
+            job = self.restore(job_id)
+            if job is None:
+                raise HTTPException(404, "This saved job is unavailable.")
+            self.jobs[job_id] = job
         return job
 
     def snapshot(self, job_id: str) -> dict:
@@ -248,7 +276,7 @@ class Jobs:
         except Exception as error:
             error_message = job_error(error, stage)
             needs_login = isinstance(error, SESSION_ERRORS)
-            logger.warning("Job %s failed during %s (%s)", job.id, stage, type(error).__name__)
+            logger.warning("Job %s failed during %s (%s): %s", job.id, stage, type(error).__name__, str(error) if isinstance(error, CurationFailure) else "Details withheld")
         with self.lock:
             if isinstance(result, CollectedProfile):
                 job.profile = result
@@ -356,6 +384,18 @@ def create_app(output_dir: Path = WORKSPACE / "downloads" / "ui") -> FastAPI:
         except DisplayError as error:
             raise HTTPException(422, str(error)) from error
         return jobs.new(lambda job, _: collect_profile(saved_client(), username, job.directory))
+
+    @app.get("/api/saved-jobs")
+    def saved_jobs():
+        if not jobs.output_dir.exists():
+            return []
+        saved = []
+        for folder in jobs.output_dir.iterdir():
+            job = jobs.restore(folder.name)
+            if job and job.profile and job.export:
+                saved.append({"id": job.id, "username": job.profile.metadata.get("username", "Unknown"),
+                              "posts": job.export.posts, "modified": folder.stat().st_mtime})
+        return sorted(saved, key=lambda item: item["modified"], reverse=True)
 
     @app.get("/api/jobs/{job_id}")
     def job_status(job_id: str):
