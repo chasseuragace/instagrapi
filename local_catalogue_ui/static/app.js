@@ -96,7 +96,14 @@ async function request(path, body, method = "POST") {
     options.body = JSON.stringify(body);
   }
   const response = await fetch(path, options);
-  const result = await response.json();
+  const raw = await response.text();
+  let result;
+  try { result = JSON.parse(raw); }
+  catch {
+    throw new Error(response.ok
+      ? "The server returned an unreadable response. Retry the operation."
+      : "The server could not complete the request (HTTP " + response.status + "). Retry to reuse saved work.");
+  }
   if (!response.ok) {
     throw new Error(typeof result.detail === "string" ? result.detail : "Check the form and try again.");
   }
@@ -235,6 +242,7 @@ async function previewPosts(options) {
     $("review").hidden = false;
     $("post-grid").replaceChildren();
     const choices = {};
+    refreshCaptionStatus();
     for (const post of posts) {
       const card = document.createElement("article");
       card.className = "post-card";
@@ -432,7 +440,82 @@ async function previewPosts(options) {
       };
       const captionActions = document.createElement("div"); captionActions.className = "caption-actions";
       captionActions.append(saveCaption, captionStatus);
-      card.append(captionLabel, captionActions); $("post-grid").append(card);
+      card.append(captionLabel, captionActions);
+      const photos = post.items.filter(item => !item.video && item.photo);
+      if (photos.length) {
+        const selectedImages = new Set(photos.map(item => item.id));
+        const imageChoices = document.createElement("div"); imageChoices.className = "caption-image-choices";
+        for (const [index, item] of photos.entries()) {
+          const label = document.createElement("label");
+          const selected = document.createElement("input"); selected.type = "checkbox"; selected.checked = true;
+          selected.onchange = () => {
+            selected.checked ? selectedImages.add(item.id) : selectedImages.delete(item.id);
+          };
+          label.append(selected, "Image " + (index + 1)); imageChoices.append(label);
+        }
+        const generate = document.createElement("button");
+        generate.className = "secondary generate-caption"; generate.textContent = "Generate caption";
+        generate.disabled = !captionServiceReady;
+        const suggestion = document.createElement("textarea"); suggestion.rows = 5;
+        suggestion.setAttribute("aria-label", "Suggested caption");
+        const panel = document.createElement("div"); panel.className = "caption-suggestion"; panel.hidden = true;
+        const use = document.createElement("button"); use.textContent = "Use suggestion";
+        use.onclick = () => { caption.value = suggestion.value; captionStatus.textContent = "Unsaved"; };
+        const dismiss = document.createElement("button"); dismiss.className = "secondary"; dismiss.textContent = "Dismiss";
+        dismiss.onclick = () => { panel.hidden = true; };
+        panel.append(suggestion, use, dismiss);
+        const generationStatus = document.createElement("p");
+        generationStatus.setAttribute("role", "status");
+        const cancel = document.createElement("button"); cancel.textContent = "Cancel";
+        cancel.className = "secondary"; cancel.hidden = true;
+        let cancelled = false;
+        cancel.onclick = () => { cancelled = true; generationStatus.textContent = "Stopping after the current request. Completed batches remain saved."; };
+        generate.onclick = async () => {
+          const ids = [...selectedImages];
+          if (!ids.length) { generationStatus.textContent = "Select at least one image."; return; }
+          const inputCaption = caption.value;
+          const model = $("caption-model").value;
+          generate.disabled = true; generate.dataset.running = "true";
+          cancelled = false; cancel.hidden = false;
+          const started = Date.now();
+          let stage = "Preparing " + ids.length + " images";
+          const tick = setInterval(() => {
+            if (!cancelled) generationStatus.textContent = stage + " · " + Math.floor((Date.now() - started) / 1000) + " s";
+          }, 1000);
+          let completed = 0;
+          try {
+            const observations = [];
+            const total = Math.ceil(ids.length / 2);
+            for (let index = 0; index < ids.length; index += 2) {
+              if (cancelled) break;
+              stage = "Analysing images " + (index + 1) + "–" + Math.min(index + 2, ids.length) + " · batch " + (completed + 1) + " of " + total;
+              generationStatus.textContent = stage;
+              const batch = ids.slice(index, index + 2);
+              const result = await request(`/api/jobs/${reviewJobId}/caption-suggestion/${post.pk}`,
+                {caption:inputCaption, images:batch, model});
+              observations.push({images:batch, text:result.text}); completed++;
+            }
+            if (cancelled) { generationStatus.textContent = "Cancelled. " + completed + " batches saved. Click Retry to continue."; return; }
+            stage = "Combining observations"; generationStatus.textContent = stage;
+            const result = await request(`/api/jobs/${reviewJobId}/caption-merge/${post.pk}`,
+              {caption:inputCaption, observations, model});
+            if (!cancelled) {
+              suggestion.value = result.text; panel.hidden = false;
+              generationStatus.textContent = "Caption ready for review.";
+            }
+          } catch (error) { generationStatus.textContent = error.message + " · " + completed + " batches saved. Retry reuses completed work."; }
+          finally {
+            clearInterval(tick); cancel.hidden = true;
+            delete generate.dataset.running; generate.disabled = !captionServiceReady;
+            generate.textContent = "Retry / generate caption";
+          }
+        };
+        request(`/api/jobs/${reviewJobId}/caption-suggestion/${post.pk}`, undefined, "GET")
+          .then(result => { if (result.text) { suggestion.value = result.text; panel.hidden = false; } })
+          .catch(error => appMessage(error.message, true));
+        card.append(imageChoices, generate, cancel, generationStatus, panel);
+      }
+      $("post-grid").append(card);
     }
     function selectTab(kind) {
       $("post-grid").dataset.kind = kind;
@@ -527,3 +610,28 @@ $("revise-source").onclick = async () => {
     watch(revised);
   } catch (error) { appMessage(error.message, true); }
 };
+
+let captionServiceReady = false;
+async function refreshCaptionStatus() {
+  $("refresh-caption-status").disabled = true;
+  try {
+    const state = await request("/api/caption-status", undefined, "GET");
+    captionServiceReady = state.ready;
+    $("caption-service-status").textContent = state.message;
+    const previous = $("caption-model").value;
+    $("caption-model").replaceChildren();
+    for (const model of state.models) {
+      const option = document.createElement("option"); option.value = model; option.textContent = model;
+      $("caption-model").append(option);
+    }
+    if (state.models.includes(previous)) $("caption-model").value = previous;
+    for (const button of document.querySelectorAll(".generate-caption")) {
+      button.disabled = !state.ready || Boolean(job?.export || job?.running || button.dataset.running);
+    }
+  } catch (error) {
+    captionServiceReady = false;
+    $("caption-service-status").textContent = "Caption provider unavailable. Refresh status to retry.";
+    document.querySelectorAll(".generate-caption").forEach(button => { button.disabled = true; });
+  } finally { $("refresh-caption-status").disabled = false; }
+}
+$("refresh-caption-status").onclick = refreshCaptionStatus;
