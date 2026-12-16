@@ -83,14 +83,34 @@ uv pip install --python .venv/bin/python -e . -r local_catalogue_ui/requirements
   Instagram and its media hosts. It does not use a browser automation service
   or a hosted scraping platform. Downloaded media and the profile manifest are
   saved locally.
-- During AI curation, the script sends batched post captions, post IDs, and
-  image-count/presence metadata to the configured OpenAI-compatible model
-  endpoint (Groq by default). It does not upload the photos or profile bio.
+- During ZIP AI curation, the script sends batched post captions, post IDs, and
+  image-count/presence metadata to Groq by default. When Groq retries are
+  exhausted or its quota is unavailable, the configured Gemini fallback can
+  receive the same request. This path does not upload photos or the profile bio.
   Email addresses and phone-number patterns are redacted before sending, but
-  caption text should still be treated as data shared with that model provider.
+  caption text should still be treated as data shared with those providers.
+- The separate Review posts caption-assistance feature sends the selected image
+  files and caption text to its configured caption provider, Gemini by default.
+  Keep provider keys in the ignored local environment file.
+
+## Curation provider fallback
+
+Groq remains the primary provider for ZIP curation. Set
+`LLM_FALLBACK_PROVIDER=gemini` and list one or more Gemini model IDs in
+`LLM_FALLBACK_MODELS` to enable fallback. The fallback uses the same
+`GEMINI_API_KEY` and `GEMINI_API_BASE_URL` settings as Review posts caption
+assistance. It runs after Groq retries fail or Groq quota selection cannot
+continue. The UI reports the switch, and each accepted interpretation records
+its provider and model in the saved checkpoint and curation report. Previously
+completed checkpoint entries remain reusable when fallback is enabled.
 - The curation report, generated ZIP, Instagram session settings, and provider
   key are local files. Do not commit profile downloads, generated exports,
   session files, API keys, or other private account data.
+- The scraper writes request/response diagnostics and runtime errors to
+  `downloads/ui/scraper-run.log`. It overwrites this file when the UI starts.
+  Text prompts and provider responses are logged; image bytes are represented
+  by their byte count and SHA-256 digest. API keys and authorization headers
+  are omitted. The downloads directory is Git-ignored.
 
 ## Catalogue preparation behavior
 

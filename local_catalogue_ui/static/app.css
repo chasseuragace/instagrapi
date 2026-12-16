@@ -96,6 +96,7 @@ textarea { display:block; width:100%; resize:vertical; font:inherit; font-weight
 .caption-service { display:flex; flex-wrap:wrap; gap:.75rem; align-items:center; padding:1rem 0; border-bottom:1px solid var(--line); }
 .caption-service span { flex:1; color:var(--muted); font-size:.85rem; }
 .caption-service select { width:auto; max-width:300px; }
+.caption-service label { display:flex; align-items:center; gap:.4rem; color:var(--muted); font-size:.8rem; }
 .caption-image-choices { display:flex; flex-wrap:wrap; gap:.5rem; margin:.75rem 0; }
 .caption-image-choices label { display:flex; align-items:center; gap:.25rem; font-size:.75rem; }
 .caption-suggestion { margin-top:.75rem; padding:.75rem; background:#edf5f1; border-radius:8px; }

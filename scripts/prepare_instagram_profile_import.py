@@ -10,10 +10,12 @@ from __future__ import annotations
 import argparse
 import json
 import hashlib
+import logging
 import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from collections import defaultdict
@@ -22,7 +24,12 @@ from dataclasses import dataclass
 from math import isfinite
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any
+from typing import Any, Protocol
+
+try:
+    from scripts.run_diagnostics import log_event, log_exception
+except ModuleNotFoundError:  # Running this file directly puts scripts/ on sys.path.
+    from run_diagnostics import log_event, log_exception
 
 
 WORKSPACE = Path(__file__).resolve().parents[1]
@@ -43,6 +50,7 @@ PRODUCT_HINTS = re.compile(
 PHONE = re.compile(r"(?<!\w)(?:\+?\d[\d\s().-]{7,}\d)(?!\w)")
 EMAIL = re.compile(r"\b[^\s@]+@[^\s@]+\.[^\s@]+\b")
 Progress = Callable[[str, int | None, int | None], None]
+logger = logging.getLogger(__name__)
 
 
 def load_dotenv(path: Path) -> None:
@@ -204,10 +212,75 @@ def header_integer(headers: Any, name: str) -> int | None:
         return None
 
 
+class StructuredFallback(Protocol):
+    name: str
+
+    def complete(self, model: str, prompt: str, system_prompt: str) -> dict[str, Any]: ...
+
+
+class GeminiStructuredFallback:
+    """Gemini's native generateContent adapter for structured catalogue output."""
+
+    name = "Gemini"
+
+    def __init__(self, api_key: str, base_url: str):
+        self.api_key = api_key.strip()
+        self.base_url = base_url.rstrip("/")
+
+    def complete(self, model: str, prompt: str, system_prompt: str) -> dict[str, Any]:
+        if not self.api_key:
+            raise ValueError("GEMINI_API_KEY is not configured")
+        model_name = model.removeprefix("models/")
+        url = f"{self.base_url}/models/{urllib.parse.quote(model_name, safe='')}:generateContent"
+        payload = {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "generationConfig": {
+                "temperature": 0.2,
+                "maxOutputTokens": 4096,
+                "responseMimeType": "application/json",
+            },
+        }
+        body = json.dumps(payload).encode("utf-8")
+        request = urllib.request.Request(url, data=body, headers={
+            "Content-Type": "application/json",
+            "User-Agent": "InstagramProfileCatalogueImporter/1.0",
+            "x-goog-api-key": self.api_key,
+        }, method="POST")
+        log_event(logger, "llm_request", provider=self.name, model=model, endpoint=url,
+                  payload=payload, api_key_header_omitted=True)
+        try:
+            with urllib.request.urlopen(request, timeout=180) as response:
+                raw_text = response.read().decode("utf-8")
+                log_event(logger, "llm_response", provider=self.name, model=model,
+                          status=response.status, body=raw_text[:200000])
+        except urllib.error.HTTPError as error:
+            body_text = error.read(200000).decode("utf-8", "replace")
+            log_event(logger, "llm_response", provider=self.name, model=model,
+                      status=error.code, body=body_text)
+            log_exception(logger, "llm_request_failed", error)
+            raise RuntimeError(f"Gemini HTTP {error.code}") from error
+        except Exception as error:
+            log_exception(logger, "llm_request_failed", error)
+            raise
+        raw = json.loads(raw_text)
+        candidates = raw.get("candidates", [])
+        parts = candidates[0].get("content", {}).get("parts", []) if candidates else []
+        content = "".join(part.get("text", "") for part in parts if isinstance(part, dict))
+        content = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", content.strip(), flags=re.I)
+        parsed = json.loads(content)
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("items"), list):
+            raise ValueError("Gemini response must contain an items array")
+        return parsed
+
+
 class ModelRotator:
     def __init__(
         self, models: list[str], base_url: str, api_key: str, delay: float, retries: int,
         progress: Progress | None = None,
+        fallback_provider: StructuredFallback | None = None,
+        fallback_models: list[str] | None = None,
+        run_id: str | None = None,
     ):
         self.models = models
         self.url = model_request_url(base_url)
@@ -219,6 +292,9 @@ class ModelRotator:
         self.next_model_index = 0
         self.progress = progress
         self.quotas: dict[str, dict[str, Any]] = {model: {} for model in models}
+        self.fallback_provider = fallback_provider
+        self.fallback_models = fallback_models or []
+        self.run_id = run_id or "unknown"
 
     def _record_rate_limits(self, model: str, headers: Any, usage: dict[str, Any] | None = None) -> None:
         quota = self.quotas[model]
@@ -280,6 +356,8 @@ class ModelRotator:
                 self.next_model_index = (index + 1) % len(self.models)
                 return model
 
+            if self.fallback_provider:
+                raise RuntimeError("No primary Groq model is currently available within its quota.")
             if all_daily_limited:
                 near_resets = [instant for instant in blocked_until if instant > now and instant - now <= 120]
                 if near_resets:
@@ -320,42 +398,56 @@ class ModelRotator:
             if parts:
                 summaries.append(f"{model}: " + ", ".join(parts))
         if summaries:
-            print("Groq rate-limit status (latest response per model):")
+            print("Primary provider rate-limit status (latest response per model):")
             for summary in summaries:
                 print(f"  {summary}")
 
     def complete(self, prompt: str) -> dict[str, Any]:
         last_error: Exception | None = None
         attempts_made = 0
+        fallback_attempted = False
         for attempt in range(self.retries + 1):
             attempts_made += 1
-            model = self._choose_model(prompt)
-            self.call_count += 1
-            wait = self.next_call_at - time.monotonic()
-            if wait > 0:
-                time.sleep(wait)
-            body = json.dumps({
-                "model": model,
-                "temperature": 1,
-                "max_completion_tokens": 4096,
-                "response_format": {"type": "json_object"},
-                "messages": [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": prompt},
-                ],
-            }).encode("utf-8")
-            headers = {
-                "Content-Type": "application/json",
-                "User-Agent": "InstagramProfileCatalogueImporter/1.0",
-            }
-            if self.api_key:
-                headers["Authorization"] = f"Bearer {self.api_key}"
-            request = urllib.request.Request(self.url, data=body, headers=headers, method="POST")
-            self.next_call_at = time.monotonic() + self.delay
+            model: str | None = None
             try:
+                model = self._choose_model(prompt)
+                self.call_count += 1
+                wait = self.next_call_at - time.monotonic()
+                if wait > 0:
+                    time.sleep(wait)
+                if self.progress:
+                    self.progress(f"Waiting for Groq model {model} · attempt {attempt + 1}/{self.retries + 1} · timeout 180 s", None, None)
+                body = json.dumps({
+                    "model": model,
+                    "temperature": 1,
+                    "max_completion_tokens": 4096,
+                    "response_format": {"type": "json_object"},
+                    "messages": [
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": prompt},
+                    ],
+                }).encode("utf-8")
+                headers = {
+                    "Content-Type": "application/json",
+                    "User-Agent": "InstagramProfileCatalogueImporter/1.0",
+                }
+                if self.api_key:
+                    headers["Authorization"] = f"Bearer {self.api_key}"
+                request = urllib.request.Request(self.url, data=body, headers=headers, method="POST")
+                log_event(logger, "llm_request", run_id=self.run_id, provider="Groq", model=model,
+                          endpoint=self.url, attempt=attempt + 1, timeout_seconds=180,
+                          payload=json.loads(body), authorization_header_omitted=True)
+                self.next_call_at = time.monotonic() + self.delay
                 with urllib.request.urlopen(request, timeout=180) as response:
                     self._record_rate_limits(model, response.headers)
-                    raw = json.loads(response.read().decode("utf-8"))
+                    raw_text = response.read().decode("utf-8")
+                    log_event(logger, "llm_response", run_id=self.run_id, provider="Groq", model=model,
+                              status=response.status, body=raw_text[:200000],
+                              rate_limit_headers={name: response.headers.get(name) for name in (
+                                  "x-ratelimit-limit-requests", "x-ratelimit-remaining-requests",
+                                  "x-ratelimit-reset-requests", "x-ratelimit-limit-tokens",
+                                  "x-ratelimit-remaining-tokens", "x-ratelimit-reset-tokens")})
+                    raw = json.loads(raw_text)
                 content = raw["choices"][0]["message"]["content"]
                 if isinstance(content, list):
                     content = "".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
@@ -366,25 +458,58 @@ class ModelRotator:
                 if not isinstance(parsed, dict) or not isinstance(parsed.get("items"), list):
                     raise ValueError("model response must contain an items array")
                 self._record_rate_limits(model, {}, raw.get("usage") if isinstance(raw.get("usage"), dict) else None)
-                print(f"Interpreted batch with model {model}.")
-                return parsed
+                print(f"Interpreted batch with Groq model {model}.")
+                return {**parsed, "_provider": "Groq", "_model": model}
             except urllib.error.HTTPError as error:
-                self._record_rate_limits(model, error.headers)
+                if self.progress:
+                    self.progress(f"Groq returned HTTP {error.code} · attempt {attempt + 1}/{self.retries + 1}", None, None)
+                if model is not None:
+                    self._record_rate_limits(model, error.headers)
                 try:
-                    detail = error.read(1_200).decode("utf-8", "replace").strip()
+                    detail = error.read(200_000).decode("utf-8", "replace").strip()
                 except OSError:
                     detail = ""
-                last_error = RuntimeError(f"HTTP {error.code}" + (f": {detail}" if detail else ""))
+                log_event(logger, "llm_response", run_id=self.run_id, provider="Groq", model=model,
+                          status=error.code, body=detail)
+                last_error = RuntimeError(f"Groq HTTP {error.code}" + (f": {detail}" if detail else ""))
                 if error.code not in {408, 409, 429, 500, 502, 503, 504} or attempt == self.retries:
                     break
-                retry_after = error.headers.get("Retry-After")
-                retry_seconds = parse_reset_seconds(retry_after)
-                if retry_seconds is not None:
+                retry_after = error.headers.get("Retry-After") if error.headers else None
+                retry_seconds = parse_reset_seconds(retry_after) if error.headers else None
+                if retry_seconds is not None and model is not None:
                     self.quotas[model]["retry_at"] = time.monotonic() + retry_seconds
-            except (urllib.error.URLError, TimeoutError, ValueError, KeyError, IndexError, TypeError) as error:
+            except (urllib.error.URLError, TimeoutError, ValueError, KeyError, IndexError, TypeError, RuntimeError) as error:
                 last_error = error
-                if attempt == self.retries:
+                log_exception(logger, "groq_request_failed", error)
+                if self.progress:
+                    self.progress(f"Groq request failed ({type(error).__name__}) · attempt {attempt + 1}/{self.retries + 1}", None, None)
+                if model is None or attempt == self.retries:
                     break
+        if self.fallback_provider and self.fallback_models:
+            fallback_attempted = True
+            log_event(logger, "llm_fallback_selected", run_id=self.run_id, primary="Groq",
+                      fallback="Gemini", models=self.fallback_models, reason=str(last_error))
+            if self.progress:
+                self.progress("Groq attempts exhausted. Switching to Gemini fallback…", None, None)
+            for model in self.fallback_models:
+                if self.progress:
+                    self.progress(f"Waiting for Gemini model {model} · fallback after Groq failure", None, None)
+                try:
+                    parsed = self.fallback_provider.complete(model, prompt, SYSTEM_PROMPT)
+                    if not isinstance(parsed, dict) or not isinstance(parsed.get("items"), list):
+                        raise ValueError("Gemini response must contain an items array")
+                    log_event(logger, "llm_fallback_succeeded", run_id=self.run_id, provider="Gemini",
+                              model=model)
+                    print(f"Interpreted batch with Gemini fallback model {model}.")
+                    return {**parsed, "_provider": "Gemini fallback", "_model": model}
+                except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, ValueError, KeyError, IndexError, TypeError, RuntimeError) as error:
+                    last_error = error
+                    log_exception(logger, "gemini_fallback_failed", error)
+                    if self.progress:
+                        code = f" HTTP {error.code}" if isinstance(error, urllib.error.HTTPError) else ""
+                        self.progress(f"Gemini fallback model {model} failed{code} · trying the next configured model", None, None)
+        if fallback_attempted:
+            raise RuntimeError(f"Groq retries and Gemini fallback failed: {last_error}")
         raise RuntimeError(f"LLM request failed after {attempts_made} attempt(s): {last_error}")
 
 
@@ -405,6 +530,9 @@ class CurationFailure(RuntimeError):
 
 def safe_failure(error: Exception) -> str:
     message = str(error)
+    if "Gemini fallback failed" in message:
+        match = re.search(r"HTTP (\d{3})", message)
+        return f"Groq retries and Gemini fallback failed{f' with HTTP {match.group(1)}' if match else ''}."
     if "no daily requests remaining" in message:
         return "All configured models have exhausted their daily request quota."
     if "insufficient quota" in message:
@@ -450,8 +578,13 @@ def interpret_batches(
                 cached = json.loads(checkpoint.read_text(encoding="utf-8"))
                 if isinstance(cached, dict):
                     batch_results = {k: v for k, v in cached.items() if k in requested and isinstance(v, dict)}
+                    for value in batch_results.values():
+                        value.setdefault("_llm_provider", "Saved checkpoint (provider unknown)")
+                        value.setdefault("_llm_model", "")
             except (OSError, ValueError):
                 pass
+        if batch_results and progress:
+            progress(f"Reusing {len(batch_results)} saved results in batch {batch}/{total}.", batch - 1, total)
         def save_batch() -> None:
             if not checkpoint:
                 return
@@ -484,14 +617,20 @@ def interpret_batches(
                     continue
                 response_id = str(response_id)
                 if response_id in missing and response_id not in batch_results:
-                    batch_results[response_id] = validate_interpretation(item)
+                    interpretation = validate_interpretation(item)
+                    interpretation["_llm_provider"] = response.get("_provider", "Unknown provider")
+                    interpretation["_llm_model"] = response.get("_model", "")
+                    batch_results[response_id] = interpretation
             save_batch()
         missing = requested - batch_results.keys()
         if missing:
             raise CurationFailure(f"Batch {batch}/{total}: model omitted {len(missing)} post(s) after a targeted retry. Completed entries were saved.")
         results.update(batch_results)
         if progress:
-            progress(f"Completed batch {batch} of {total}.", batch, total)
+            sources = sorted({f"{item.get('_llm_provider', 'provider unknown')} ({item.get('_llm_model', 'model unknown')})"
+                              for item in batch_results.values()})
+            provider_note = " with " + ", ".join(sources) if sources else ""
+            progress(f"Completed batch {batch} of {total}{provider_note}.", batch, total)
     return results
 
 
@@ -556,6 +695,8 @@ def build_curation(records: list[dict[str, Any]], interpretations: dict[str, dic
             "confidence": suggestion["confidence"],
             "evidence": suggestion["evidence"],
             "evidence_errors": bad_evidence,
+            "llm_provider": suggestion.get("_llm_provider", "Saved checkpoint (provider unknown)"),
+            "llm_model": suggestion.get("_llm_model", ""),
             "price_npr": price,
             "price_source": price_source if is_product else None,
             "stock": DEFAULT_STOCK,
@@ -596,8 +737,7 @@ def grouped_products(curation: dict[str, Any]) -> list[dict[str, Any]]:
     groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for item in curation["posts"]:
         if item["is_product"] and not item["blockers"]:
-            groups[item["group_key"] or safe_slug(item["name"])].append(item)
-    merge_branded_group_aliases(groups, curation["brand"])
+            groups[str(item["id"])].append(item)
     products: list[dict[str, Any]] = []
     for key, posts in sorted(groups.items()):
         explicit_prices = {post["price_npr"] for post in posts if post["price_source"] == "caption"}
@@ -758,11 +898,30 @@ def curate_export(
     api_key = os.getenv("LLM_API_KEY", "")
     if "groq.com" in base_url and not api_key:
         raise ValueError("Set LLM_API_KEY in scripts/instagram-import.env for Groq.")
+    fallback_name = os.getenv("LLM_FALLBACK_PROVIDER", "").strip().lower()
+    fallback_provider: StructuredFallback | None = None
+    fallback_models: list[str] = []
+    if fallback_name:
+        if fallback_name != "gemini":
+            raise ValueError("LLM_FALLBACK_PROVIDER must be gemini or empty.")
+        fallback_api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        if not fallback_api_key:
+            raise ValueError("Set GEMINI_API_KEY in scripts/instagram-import.env to enable the Gemini fallback.")
+        fallback_models = [model.strip() for model in os.getenv("LLM_FALLBACK_MODELS", "gemini-2.5-flash").split(",") if model.strip()]
+        if not fallback_models:
+            raise ValueError("Set at least one model in LLM_FALLBACK_MODELS.")
+        fallback_provider = GeminiStructuredFallback(
+            fallback_api_key,
+            os.getenv("GEMINI_API_BASE_URL", "https://generativelanguage.googleapis.com/v1beta"),
+        )
 
     brand = profile_brand(data, profile_path)
     brand_slug = safe_slug(brand)
     records = [post_record(post, index, source) for index, post in enumerate(data["posts"])]
-    rotator = ModelRotator(models, base_url, api_key, delay, retries, progress)
+    rotator = ModelRotator(
+        models, base_url, api_key, delay, retries, progress,
+        fallback_provider=fallback_provider, fallback_models=fallback_models, run_id=source.name,
+    )
     interpretations = interpret_batches(records, rotator, chunk_size, progress, checkpoint_dir=source / ".curation-checkpoints")
     if progress:
         progress("Preparing the catalogue files…", None, None)

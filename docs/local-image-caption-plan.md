@@ -1,4 +1,26 @@
-# Local image caption assistance
+# Image caption assistance
+
+Caption generation uses a small provider interface so the review workflow does
+not depend on one vendor's request or response format. Gemini uses its native
+`generateContent` API, including `x-goog-api-key`, `inlineData` images, and
+candidate/parts text responses. LM Studio and other OpenAI-compatible services
+use a separate adapter. The ZIP curation LLM settings remain independent.
+
+Choose Gemini or LM Studio from the provider selector in Review posts. The
+selection is remembered in this browser. `CAPTION_PROVIDER` in
+`scripts/instagram-import.env` supplies the initial selection, and
+`GEMINI_API_KEY` authenticates Gemini requests. Refresh status after changing
+provider availability. Gemini model discovery lists generation-capable models
+in the Gemini and Gemma families; it omits model IDs that identify speech,
+transcription, image generation, computer use, or robotics tasks. Set optional
+`GEMINI_VISION_MODELS` to a comma-separated allowlist if you want to restrict
+the picker further. LM Studio uses `LM_STUDIO_BASE_URL` or the default
+`http://127.0.0.1:1234/v1` and discovers loaded vision models. For another compatible endpoint, set
+`CAPTION_PROVIDER=openai-compatible`, `CAPTION_BASE_URL`, `CAPTION_API_KEY`,
+and `CAPTION_VISION_MODELS`. Restart the scraper after changing its env file.
+
+The Gemini API key and selected images are sent to Google's Gemini API when
+caption generation runs. Keep the key only in the ignored local env file.
 
 ## Feasibility and prerequisite
 
@@ -55,26 +77,18 @@ post ID, selected image IDs, input caption, model, prompt version, and output.
 Reopening a job restores suggestions. Existing caption and source revisions
 continue to govern saved edits and catalogue regeneration.
 
-Capability reporting should use LM Studio metadata when supported and a small
-explicit compatibility probe when metadata is insufficient. Cache the result
-per model and invalidate it on Refresh status. Endpoint availability alone
-cannot establish image support.
+Capability reporting uses each provider's model metadata where available and
+does not treat endpoint availability alone as proof that a model can generate.
+Refresh status queries the configured provider again.
 
 ## Delivery and checks
 
-First verify one real photo with the chosen local vision model. Then implement
-status discovery, generation, suggestion review, persistence, and the UI.
-Check unavailable service, a text-only model, one and two images, empty captions,
+The review UI supports unavailable service, one or two images, empty captions,
 request failure, regeneration, refresh recovery, and reopening a saved suggestion.
 Confirm a saved accepted caption reaches the catalogue source manifest.
 Apply the same service later to approved video frames.
 
 ## Implemented provider configuration
-
-Set CAPTION_BASE_URL, CAPTION_API_KEY, and CAPTION_VISION_MODELS in
-scripts/instagram-import.env or the workspace .env. The model list is
-comma separated and must name models that support image input. LM Studio
-uses automatic vision discovery with the default endpoint.
 
 Changing environment files requires restarting the scraper. Refresh status
 checks the configured provider again. Caption batches are cached with provider,

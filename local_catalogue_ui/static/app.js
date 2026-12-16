@@ -9,6 +9,7 @@ const sessionKey = "instagram-catalogue-job";
 let job = null;
 let stream = null;
 let submitting = false;
+let operationTimer = null;
 
 function appMessage(message, isError = false) {
   $("activity").hidden = false;
@@ -69,7 +70,19 @@ function render(snapshot) {
     $("report").href = `${base}/report`;
   }
 
+  clearInterval(operationTimer);
   appMessage(job.error || job.message, Boolean(job.error));
+  if (job.running) {
+    const message = job.message;
+    const started = job.operation_started || Date.now() / 1000;
+    operationTimer = setInterval(() => {
+      const elapsed = Math.max(0, Math.floor(Date.now()/1000 - started));
+      const wait = message.match(/^Waiting ([0-9.]+) seconds/);
+      const current = wait ? message.replace(wait[0], "Waiting " + Math.max(0, Math.ceil(Number(wait[1]) - elapsed)) + " seconds") : message;
+      status.textContent = current + " · " + elapsed +
+        " s elapsed" + (job.total ? " · " + (job.completed || 0) + "/" + job.total + " batches completed" : "");
+    }, 1000);
+  }
   if (job.login_commands) {
     $("login-command").textContent = job.login_commands[0];
     $("login-2fa-command").textContent = job.login_commands[1];
@@ -475,6 +488,7 @@ async function previewPosts(options) {
           if (!ids.length) { generationStatus.textContent = "Select at least one image."; return; }
           const inputCaption = caption.value;
           const model = $("caption-model").value;
+          const provider = $("caption-provider").value;
           generate.disabled = true; generate.dataset.running = "true";
           cancelled = false; cancel.hidden = false;
           const started = Date.now();
@@ -492,13 +506,13 @@ async function previewPosts(options) {
               generationStatus.textContent = stage;
               const batch = ids.slice(index, index + 2);
               const result = await request(`/api/jobs/${reviewJobId}/caption-suggestion/${post.pk}`,
-                {caption:inputCaption, images:batch, model});
+                {caption:inputCaption, images:batch, model, provider});
               observations.push({images:batch, text:result.text}); completed++;
             }
             if (cancelled) { generationStatus.textContent = "Cancelled. " + completed + " batches saved. Click Retry to continue."; return; }
             stage = "Combining observations"; generationStatus.textContent = stage;
             const result = await request(`/api/jobs/${reviewJobId}/caption-merge/${post.pk}`,
-              {caption:inputCaption, observations, model});
+              {caption:inputCaption, observations, model, provider});
             if (!cancelled) {
               suggestion.value = result.text; panel.hidden = false;
               generationStatus.textContent = "Caption ready for review.";
@@ -555,8 +569,22 @@ async function loadDraft() {
   const id = job.id;
   try {
     const draft = await request(`/api/jobs/${id}/draft`, undefined, "GET");
-    $("draft-review").hidden = !draft.products.length;
+    $("draft-review").hidden = !draft.products.length && !draft.skipped?.length;
     $("draft-products").replaceChildren();
+    const skipped = document.createElement("div");
+    skipped.className = "skipped-posts";
+    if (draft.skipped?.length) {
+      const heading = document.createElement("h3");
+      heading.textContent = draft.skipped.length + " skipped post(s)";
+      skipped.append(heading);
+      for (const item of draft.skipped) {
+        const reason = document.createElement("p");
+        reason.textContent = (item.name || item.id) + " · " + item.id + " · " +
+          item.reasons.map(reason => reason.replaceAll("_", " ")).join(", ");
+        skipped.append(reason);
+      }
+      $("draft-products").append(skipped);
+    }
     const inputs = [];
     function validate(state) {
       inputs.forEach((input, index) => {
@@ -612,10 +640,14 @@ $("revise-source").onclick = async () => {
 };
 
 let captionServiceReady = false;
+const allowedCaptionProviders = new Set(["gemini", "lm-studio"]);
+const savedCaptionProvider = localStorage.getItem("caption-provider");
+if (allowedCaptionProviders.has(savedCaptionProvider)) $("caption-provider").value = savedCaptionProvider;
 async function refreshCaptionStatus() {
   $("refresh-caption-status").disabled = true;
   try {
-    const state = await request("/api/caption-status", undefined, "GET");
+    const selectedProvider = $("caption-provider").value;
+    const state = await request(`/api/caption-status?provider=${encodeURIComponent(selectedProvider)}`, undefined, "GET");
     captionServiceReady = state.ready;
     $("caption-service-status").textContent = state.message;
     const previous = $("caption-model").value;
@@ -635,3 +667,7 @@ async function refreshCaptionStatus() {
   } finally { $("refresh-caption-status").disabled = false; }
 }
 $("refresh-caption-status").onclick = refreshCaptionStatus;
+$("caption-provider").onchange = () => {
+  localStorage.setItem("caption-provider", $("caption-provider").value);
+  refreshCaptionStatus();
+};
