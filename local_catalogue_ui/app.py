@@ -7,6 +7,7 @@ import os
 import re
 import shlex
 import subprocess
+import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,7 +17,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -51,6 +52,7 @@ from scripts.prepare_instagram_profile_import import (
     find_profile,
     image_extension,
     load_curation_env,
+    write_zip,
 )
 
 
@@ -83,6 +85,10 @@ SESSION_ERRORS = (
 
 class ProfileRequest(BaseModel):
     url: str = Field(max_length=1024)
+
+
+class CaptionRequest(BaseModel):
+    caption: str = Field(max_length=22000)
 
 
 class PostsRequest(BaseModel):
@@ -212,6 +218,10 @@ class Jobs:
         if not folder.is_dir() or folder.is_symlink():
             return None
         try:
+            if (folder / "preview.json").exists() and not list(folder.glob("*profile.json")):
+                fields = json.loads((folder / "review-state.json").read_text())
+                return Job(job_id, folder, profile=CollectedProfile(fields["pk"], fields["metadata"]),
+                           stage="preview", message="Preview restored. Continue reviewing posts.")
             manifest, data = find_profile(folder, None)
             if manifest.parent.resolve() != folder.resolve():
                 return None
@@ -222,8 +232,16 @@ class Jobs:
             files = [str(f) for post in posts for f in post.get("files", [])]
             videos = sum(Path(f).suffix.lower() == ".mp4" for f in files)
             export = ProfileExport(manifest, len(posts), len(files) - videos, videos, int(data.get("skipped_videos", 0)))
-            job = Job(job_id, folder, profile=CollectedProfile("", fields), export=export,
+            state_path = folder / "review-state.json"
+            profile_pk = json.loads(state_path.read_text())["pk"] if state_path.exists() else ""
+            job = Job(job_id, folder, profile=CollectedProfile(profile_pk, fields), export=export,
                       stage="posts", message="Saved posts restored. Generate ZIP to continue.")
+            draft = folder / "catalogue-draft.json"
+            if draft.exists():
+                content = json.loads(draft.read_text())
+                reports = list(folder.glob("*-curation.json"))
+                if reports:
+                    job.catalogue = CatalogueExport(reports[0], None, len(content["products"]))
             return job
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None
@@ -286,7 +304,7 @@ class Jobs:
                 job.message = "Post export ready."
             elif isinstance(result, CatalogueExport):
                 job.catalogue = result
-                job.message = "Catalogue ZIP ready." if result.output else "No products qualified for a ZIP. See the curation report."
+                job.message = "Catalogue ZIP ready." if result.output else ("Catalogue preview ready. Review SKUs before building the ZIP." if result.products else "No products qualified. See the curation report.")
             job.error = error_message
             job.needs_login = needs_login
             job.running = self.active = False
@@ -346,7 +364,7 @@ def generate_catalogue(directory: Path, manifest: Path, progress: Progress) -> C
         chunk_size=int(os.getenv("LLM_CHUNK_SIZE", "5")),
         delay=float(os.getenv("LLM_DELAY_SECONDS", "2")),
         retries=int(os.getenv("LLM_MAX_RETRIES", "3")),
-        progress=progress,
+        progress=progress, preview_only=True,
     )
 
 
@@ -366,7 +384,7 @@ def create_app(output_dir: Path = WORKSPACE / "downloads" / "ui") -> FastAPI:
     @app.middleware("http")
     async def browser_headers(request: Request, call_next):
         response = await call_next(request)
-        response.headers["Content-Security-Policy"] = "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+        response.headers["Content-Security-Policy"] = "default-src 'self'; img-src 'self' data: blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
         response.headers["X-Content-Type-Options"] = "nosniff"
         if not request.url.path.startswith("/static/"):
             response.headers["Cache-Control"] = "no-store"
@@ -392,9 +410,11 @@ def create_app(output_dir: Path = WORKSPACE / "downloads" / "ui") -> FastAPI:
         saved = []
         for folder in jobs.output_dir.iterdir():
             job = jobs.restore(folder.name)
-            if job and job.profile and job.export:
+            if job and job.profile:
+                preview_path = folder / "preview.json"
+                count = job.export.posts if job.export else len(json.loads(preview_path.read_text()))
                 saved.append({"id": job.id, "username": job.profile.metadata.get("username", "Unknown"),
-                              "posts": job.export.posts, "modified": folder.stat().st_mtime})
+                              "posts": count, "stage": "Downloaded export" if job.export else "Preview", "modified": folder.stat().st_mtime})
         return sorted(saved, key=lambda item: item["modified"], reverse=True)
 
     @app.get("/api/jobs/{job_id}")
@@ -429,6 +449,294 @@ def create_app(output_dir: Path = WORKSPACE / "downloads" / "ui") -> FastAPI:
                     include_videos=body.include_videos, progress=progress,
                 ),
             )
+
+    @app.post("/api/jobs/{job_id}/revise")
+    def revise_source(job_id: str, request: Request):
+        verify_origin(request)
+        with jobs.lock:
+            jobs.require_idle()
+            job = jobs.get(job_id)
+            if not (job.directory / "review-state.json").exists():
+                raise HTTPException(409, "This older export has no saved source review. Start a new preview.")
+            if not job.export and not job.catalogue:
+                return job.snapshot()
+            revisions = job.directory / "revisions"
+            revisions.mkdir(exist_ok=True)
+            archive = revisions / uuid4().hex
+            archive.mkdir()
+            for path in job.directory.iterdir():
+                if path.is_file() and (path.suffix == ".zip" or path.name == "catalogue-draft.json"
+                                       or path.name.endswith("-curation.json")
+                                       or path.name.endswith("profile.json")
+                                       or path.name in {"preview.json", "selections.json", "review-state.json"}):
+                    shutil.copy2(path, archive / path.name)
+            for path in job.directory.glob("*profile.json"):
+                path.unlink()
+            for path in [job.directory / "catalogue-draft.json", *job.directory.glob("*-curation.json")]:
+                path.unlink(missing_ok=True)
+            job.export = None
+            job.catalogue = None
+            job.stage = "preview"
+            job.message = "Source review reopened. Prepare a new catalogue after saving your changes."
+            job.revision += 1
+            return job.snapshot()
+
+    @app.get("/api/jobs/{job_id}/selections")
+    def selections(job_id: str):
+        job = jobs.get(job_id)
+        path = job.directory / "selections.json"
+        return json.loads(path.read_text()) if path.exists() else {}
+
+    @app.post("/api/jobs/{job_id}/selections")
+    def save_selections(job_id: str, body: dict, request: Request):
+        verify_origin(request)
+        with jobs.lock:
+            job = jobs.get(job_id)
+            if job.running or job.export:
+                raise HTTPException(409, "This review cannot be edited right now.")
+            posts = json.loads((job.directory / "preview.json").read_text())
+            accepted = {}
+            for post in posts:
+                choice = body.get(post["pk"], {})
+                frames = choice.get("frames", [])
+                if not isinstance(frames, list) or any(
+                    not isinstance(name, str) or Path(name).name != name
+                    or not any(name.startswith(f"frame-{item['id']}-") for item in post["items"])
+                    or not (job.directory / name).is_file() for name in frames
+                ):
+                    raise HTTPException(422, "A selected frame is unavailable.")
+                accepted[post["pk"]] = {"included": bool(choice.get("included", True)), "frames": frames}
+            temporary = job.directory / "selections.tmp"
+            temporary.write_text(json.dumps(accepted))
+            temporary.replace(job.directory / "selections.json")
+        return {"saved": True}
+
+    @app.post("/api/jobs/{job_id}/caption/{post_id}")
+    def save_caption(job_id: str, post_id: str, body: CaptionRequest, request: Request):
+        verify_origin(request)
+        with jobs.lock:
+            jobs.require_idle()
+            job = jobs.get(job_id)
+            if job.export:
+                raise HTTPException(409, "Captions cannot change after media export.")
+            path = job.directory / "preview.json"
+            posts = json.loads(path.read_text())
+            post = next((post for post in posts if post["pk"] == post_id), None)
+            if post is None:
+                raise HTTPException(404, "Post unavailable.")
+            post.setdefault("original_caption", post["caption"])
+            post["caption"] = body.caption
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(posts))
+            temporary.replace(path)
+        return {"saved": True}
+
+    @app.get("/api/jobs/{job_id}/preview")
+    def saved_preview(job_id: str):
+        job = jobs.get(job_id)
+        path = job.directory / "preview.json"
+        return json.loads(path.read_text()) if path.exists() else []
+
+    @app.get("/api/jobs/{job_id}/frame/{name}")
+    def frame_image(job_id: str, name: str):
+        job = jobs.get(job_id)
+        path = job.directory / name
+        if Path(name).name != name or not name.startswith("frame-") or not path.is_file():
+            raise HTTPException(404, "Frame unavailable.")
+        return FileResponse(path, media_type="image/jpeg")
+
+    @app.post("/api/jobs/{job_id}/preview")
+    def preview(job_id: str, body: PostsRequest, request: Request):
+        verify_origin(request)
+        job = jobs.get(job_id)
+        if job.running or job.export or not job.profile:
+            raise HTTPException(409, "Collect a profile before previewing posts.")
+        client = saved_client()
+        media = client.user_medias(job.profile.pk, amount=max(5, body.count))[:body.count]
+        previous_path = job.directory / "preview.json"
+        previous = {p["pk"]: p for p in json.loads(previous_path.read_text())} if previous_path.exists() else {}
+        posts = []
+        for item in media:
+            resources = item.resources if item.media_type == 8 else [item]
+            posts.append({"pk": str(item.pk), "caption": item.caption_text,
+                          "items": [{"id": str(r.pk), "video": str(r.video_url) if r.video_url else None,
+                                     "photo": str(r.thumbnail_url) if r.thumbnail_url else None} for r in resources]})
+        for post in posts:
+            old = previous.get(post["pk"])
+            if old and "original_caption" in old:
+                post["original_caption"] = old["original_caption"]
+                post["caption"] = old["caption"]
+        job.directory.mkdir(parents=True, exist_ok=True)
+        (job.directory / "preview.json").write_text(json.dumps(posts))
+        (job.directory / "review-state.json").write_text(json.dumps({"pk": job.profile.pk, "metadata": job.profile.metadata}))
+        return posts
+
+    def preview_item(job_id: str, item_id: str):
+        job = jobs.get(job_id)
+        posts = json.loads((job.directory / "preview.json").read_text())
+        for post in posts:
+            for item in post["items"]:
+                if item["id"] == item_id:
+                    return job, item
+        raise HTTPException(404, "Media unavailable.")
+
+    @app.get("/api/jobs/{job_id}/media/{item_id}/{kind}")
+    def stream_media(job_id: str, item_id: str, kind: str, request: Request):
+        import requests
+        _, item = preview_item(job_id, item_id)
+        if kind not in {"video", "photo"} or not item[kind]:
+            raise HTTPException(404, "Media unavailable.")
+        headers = {"Range": request.headers["range"]} if "range" in request.headers else {}
+        upstream = requests.get(item[kind], headers=headers, stream=True, timeout=30)
+        if upstream.status_code not in {200, 206}:
+            upstream.close()
+            raise HTTPException(502, "Media could not load. Preview posts again to refresh.")
+        def chunks():
+            try:
+                yield from upstream.iter_content(65536)
+            finally:
+                upstream.close()
+        response_headers = {k: v for k, v in upstream.headers.items()
+                            if k.lower() in {"content-type", "content-length", "content-range", "accept-ranges"}}
+        return StreamingResponse(chunks(), status_code=upstream.status_code, headers=response_headers)
+
+    @app.post("/api/jobs/{job_id}/frames/{item_id}")
+    async def save_frame(job_id: str, item_id: str, request: Request):
+        from PIL import Image
+        from io import BytesIO
+        verify_origin(request)
+        job, item = preview_item(job_id, item_id)
+        if job.export or job.running or not item["video"]:
+            raise HTTPException(409, "This media cannot be edited.")
+        data = await request.body()
+        if len(data) > 15000000:
+            raise HTTPException(413, "Frame is too large.")
+        try:
+            image = Image.open(BytesIO(data))
+            image.load()
+        except Exception:
+            raise HTTPException(422, "Frame is unreadable.")
+        name = f"frame-{item_id}-{uuid4().hex}.jpg"
+        image.convert("RGB").save(job.directory / name, quality=95)
+        return {"file": name}
+
+    @app.post("/api/jobs/{job_id}/approve")
+    async def approve(job_id: str, request: Request):
+        import requests
+        verify_origin(request)
+        body = await request.json()
+        with jobs.lock:
+            jobs.require_idle()
+            job = jobs.get(job_id)
+            if job.export or not job.profile:
+                raise HTTPException(409, "This export is already finalized.")
+            posts = json.loads((job.directory / "preview.json").read_text())
+            def download(progress):
+                selected = []
+                for post in posts:
+                    choice = body.get(post["pk"])
+                    if choice is None:
+                        continue
+                    files = []
+                    for item in post["items"]:
+                        if not item["video"] and item["photo"]:
+                            path = job.directory / f"photo-{item['id']}.jpg"
+                            if not path.exists():
+                                response = requests.get(item["photo"], timeout=30)
+                                response.raise_for_status()
+                                path.write_bytes(response.content)
+                            files.append(str(path))
+                    for name in choice:
+                        if Path(name).name != name or not any(name.startswith(f"frame-{item['id']}-") for item in post["items"]) or not (job.directory / name).is_file():
+                            raise DisplayError("A selected frame is missing.")
+                        files.append(str(job.directory / name))
+                    if not files:
+                        raise DisplayError("Capture a frame or deselect the video post.")
+                    selected.append({"pk": post["pk"], "caption": post["caption"], "files": files})
+                if not selected:
+                    raise DisplayError("Select at least one post.")
+                manifest = job.directory / "reviewed_profile.json"
+                manifest.write_text(json.dumps({"profile": job.profile.metadata, "posts": selected}))
+                return ProfileExport(manifest, len(selected), sum(len(p["files"]) for p in selected), 0, 0)
+            return jobs.start(job, "posts", "Downloading selected photos…", download)
+
+    def draft_state(job):
+        path = job.directory / "catalogue-draft.json"
+        if not path.exists():
+            return {"products": [], "conflicts": []}
+        draft = json.loads(path.read_text())
+        owners = {}
+        conflicts = set()
+        for index, product in enumerate(draft["products"]):
+            sku = product.get("sku", "").strip()
+            count = max(1, len(product["colors"])) * max(1, len(product["sizes"]))
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", sku):
+                conflicts.add(index)
+            for identifier in [sku] + [f"{sku}-V{i:02d}" for i in range(1, count + 1)]:
+                key = identifier.casefold()
+                if key in owners:
+                    conflicts.update([index, owners[key]])
+                owners[key] = index
+        return {"products": [{"name": p["name"], "sku": p["sku"], "category": p["category"],
+                              "price": p["price_npr"], "colors": p["colors"], "sizes": p["sizes"],
+                              "description": p["description"], "images": len(p["images"])} for p in draft["products"]],
+                "conflicts": sorted(conflicts)}
+
+    @app.get("/api/jobs/{job_id}/draft")
+    def get_draft(job_id: str):
+        return draft_state(jobs.get(job_id))
+
+    @app.post("/api/jobs/{job_id}/draft")
+    def edit_draft(job_id: str, body: list[str], request: Request):
+        verify_origin(request)
+        with jobs.lock:
+            jobs.require_idle()
+            job = jobs.get(job_id)
+            path = job.directory / "catalogue-draft.json"
+            draft = json.loads(path.read_text())
+            if len(body) != len(draft["products"]):
+                raise HTTPException(422, "Product count changed. Reload the preview.")
+            for product, sku in zip(draft["products"], body):
+                product["sku"] = sku.strip()
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(draft, indent=2))
+            temporary.replace(path)
+            return draft_state(job)
+
+    @app.get("/api/jobs/{job_id}/draft-image/{index}/{image_index}")
+    def draft_image(job_id: str, index: int, image_index: int):
+        job = jobs.get(job_id)
+        draft = json.loads((job.directory / "catalogue-draft.json").read_text())
+        try:
+            if index < 0 or image_index < 0:
+                raise IndexError()
+            path = Path(draft["products"][index]["images"][image_index]).resolve()
+            if not path.is_relative_to(job.directory.resolve()):
+                raise IndexError()
+            return FileResponse(path)
+        except (IndexError, KeyError):
+            raise HTTPException(404, "Image unavailable.")
+
+    @app.post("/api/jobs/{job_id}/build-zip")
+    def build_reviewed_zip(job_id: str, request: Request):
+        verify_origin(request)
+        with jobs.lock:
+            jobs.require_idle()
+            job = jobs.get(job_id)
+            state = draft_state(job)
+            if not state["products"] or state["conflicts"]:
+                raise HTTPException(422, "Resolve SKU conflicts before building the ZIP.")
+            draft = json.loads((job.directory / "catalogue-draft.json").read_text())
+            def build(progress):
+                output = job.directory / "reviewed-import-ready.zip"
+                temporary = job.directory / "reviewed-import-ready.zip.tmp"
+                try:
+                    count = write_zip(draft["products"], temporary, draft["brand_slug"])
+                    temporary.replace(output)
+                finally:
+                    temporary.unlink(missing_ok=True)
+                return CatalogueExport(job.catalogue.report, output, len(draft["products"]), count)
+            return jobs.start(job, "catalogue", "Building reviewed ZIP…", build)
 
     @app.post("/api/jobs/{job_id}/catalogue", status_code=202)
     def catalogue(job_id: str, request: Request):

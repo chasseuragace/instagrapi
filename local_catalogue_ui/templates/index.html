@@ -10,18 +10,19 @@
 <body>
   <main>
     <header class="page-header">
-      <h1>Instagram catalogue</h1>
-      <p>Prepare an importable catalogue ZIP from your Instagram profile.</p>
+      <div class="header-brand">
+        <h1>Instagram catalogue</h1>
+        <p>Your catalogue workspace</p>
+      </div>
+      <div class="saved-jobs-control">
+        <label for="saved-jobs">Resume saved job</label>
+        <div class="actions">
+          <select id="saved-jobs"><option value="">Choose a saved job</option></select>
+          <button id="resume" class="secondary" type="button" disabled>Open job</button>
+        </div>
+      </div>
     </header>
 
-    <section aria-labelledby="saved-title">
-      <h2 id="saved-title">Resume saved export</h2>
-      <label for="saved-jobs">Downloaded posts</label>
-      <div class="actions">
-        <select id="saved-jobs"><option value="">Select a saved export</option></select>
-        <button id="resume" type="button" disabled>Open export</button>
-      </div>
-    </section>
     <section aria-labelledby="profile-title">
       <h2 id="profile-title">Profile</h2>
       <form id="profile-form">
@@ -51,18 +52,20 @@
               <label for="post-count">Number of posts</label>
               <input id="post-count" type="number" min="1" max="{{ max_posts }}" value="10" required>
             </div>
-            <label class="checkbox"><input id="include-videos" type="checkbox"> Fetch videos</label>
+
           </div>
-          <button type="submit">Fetch posts</button>
+          <button type="submit">Preview posts</button>
         </fieldset>
       </form>
       <p id="posts-summary" class="summary" hidden></p>
     </section>
 
+    <section class="review" id="review" hidden><div class="review-heading"><div><h2>Review posts</h2><p>Choose what belongs in your catalogue.</p></div></div><div class="review-tabs" role="tablist" aria-label="Media type"><button id="images-tab" role="tab" aria-selected="true">Images</button><button id="videos-tab" role="tab" aria-selected="false">Videos</button></div><div class="review-tools"><button id="unselect-all" class="secondary" type="button">Unselect all images</button></div><div id="post-grid" class="post-grid"></div><div class="review-action-bar"><p>Ready to build your export?</p><button id="approve" type="button">Download selected media</button></div></section>
     <section aria-labelledby="zip-title">
-      <h2 id="zip-title">Catalogue ZIP</h2>
+      <h2 id="zip-title">Catalogue ZIP</h2><button id="revise-source" class="secondary" type="button" hidden>Edit source review</button>
       <p>Generating the ZIP sends caption text and basic post metadata to your configured model provider. Photos stay on this Mac.</p>
-      <button id="generate" type="button" disabled>Generate ZIP</button>
+      <button id="generate" type="button" disabled>Prepare catalogue preview</button>
+      <div id="draft-review" hidden><div id="draft-products" class="post-grid"></div><p id="sku-status" role="status"></p><button id="build-zip" type="button">Build reviewed ZIP</button></div>
       <div id="catalogue-result" class="result" hidden>
         <p id="catalogue-summary"></p>
         <button id="zip-path" class="text-button path-button" type="button" aria-label="Show ZIP in Finder" hidden></button>

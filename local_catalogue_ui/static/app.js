@@ -21,6 +21,8 @@ function appMessage(message, isError = false) {
 
 function updateControls() {
   const busy = submitting || job?.running;
+  $("revise-source").hidden = !job?.export;
+  $("revise-source").disabled = Boolean(busy);
   profileForm.querySelector("button").disabled = Boolean(busy);
   $("posts-options").disabled = Boolean(busy || !job?.profile || job?.export);
   $("generate").disabled = Boolean(busy || !job?.export || job?.catalogue);
@@ -30,6 +32,7 @@ function updateControls() {
 }
 
 function render(snapshot) {
+  if (job?.id !== snapshot.id) { $("review").hidden = true; $("review").dataset.job = ""; }
   job = snapshot;
   sessionStorage.setItem(sessionKey, job.id);
   const base = `/api/jobs/${job.id}`;
@@ -53,12 +56,13 @@ function render(snapshot) {
     $("posts-summary").textContent = `${posts.posts} posts processed · ${posts.photos} photos · ${posts.videos} videos · ${posts.skipped_videos} videos skipped`;
   }
   const catalogue = job.catalogue;
+  if (!catalogue) $("draft-review").hidden = true;
   $("catalogue-result").hidden = !catalogue;
   if (catalogue) {
     const hasZip = Boolean(catalogue.zip_path);
     $("catalogue-summary").textContent = hasZip
       ? `${catalogue.products} draft products · ${catalogue.default_prices} with the NPR 1,000 default price`
-      : "No products had enough information and usable photos for the ZIP.";
+      : "Review the catalogue below before building the ZIP.";
     $("zip-path").textContent = catalogue.zip_path ?? "";
     $("zip-path").hidden = !hasZip;
     $("reveal").hidden = !hasZip;
@@ -81,6 +85,8 @@ function render(snapshot) {
     }
   }
   updateControls();
+  if (!job.running && job.catalogue) loadDraft();
+  if (job.profile && $("review").dataset.job !== job.id) previewPosts();
 }
 
 async function request(path, body, method = "POST") {
@@ -143,9 +149,9 @@ profileForm.addEventListener("submit", (event) => {
 postsForm.addEventListener("submit", (event) => {
   event.preventDefault();
   if (!job) return;
-  post(`/api/jobs/${job.id}/posts`, {
+  previewPosts({
     count: $("post-count").valueAsNumber,
-    include_videos: $("include-videos").checked,
+
   });
 });
 $("generate").addEventListener("click", () => {
@@ -202,7 +208,322 @@ fetch("/api/saved-jobs").then(r => r.json()).then(items => {
   for (const item of items) {
     const option = document.createElement("option");
     option.value = item.id;
-    option.textContent = `@${item.username} · ${item.posts} posts · ${new Date(item.modified * 1000).toLocaleString()}`;
+    option.textContent = `@${item.username} · ${item.stage || "Downloaded export"} · ${item.posts} posts · ${new Date(item.modified * 1000).toLocaleString()}`;
     savedJobs.append(option);
   }
 }).catch(() => {});
+
+async function previewPosts(options) {
+  try {
+    appMessage("Loading post previews…");
+    const posts = await request(`/api/jobs/${job.id}/preview`, options, options ? "POST" : "GET");
+    if (!posts.length) return;
+    $("review").dataset.job = job.id;
+    const storageKey = "scraper-review-" + job.id;
+    const reviewJobId = job.id;
+    const disk = await request(`/api/jobs/${reviewJobId}/selections`, undefined, "GET");
+    const stored = Object.keys(disk).length ? disk : JSON.parse(localStorage.getItem(storageKey) || "{}");
+    let saving = Promise.resolve();
+    const save = () => {
+      const data = Object.fromEntries(Object.entries(choices).map(
+        ([id, value]) => [id, {included: value.check.checked, frames: [...value.frames]}]));
+      localStorage.setItem(storageKey, JSON.stringify(data));
+      saving = saving.catch(() => {}).then(() => request(`/api/jobs/${reviewJobId}/selections`, data));
+      saving.catch(error => appMessage("Review could not save: " + error.message, true));
+      return saving;
+    };
+    $("review").hidden = false;
+    $("post-grid").replaceChildren();
+    const choices = {};
+    for (const post of posts) {
+      const card = document.createElement("article");
+      card.className = "post-card";
+      card.dataset.kind = post.items.some(item => item.video) ? "videos" : "images";
+      const label = document.createElement("label");
+      const check = document.createElement("input");
+      check.type = "checkbox"; check.checked = stored[post.pk]?.included ?? true;
+      check.onchange = save;
+      label.append(check, "Include post"); card.append(label);
+      const frames = stored[post.pk]?.frames || [];
+      choices[post.pk] = {check, frames};
+      const mediaList = document.createElement("div");
+      mediaList.className = "media-list";
+      card.append(mediaList);
+      for (const item of post.items) {
+        const base = `/api/jobs/${job.id}/media/${item.id}`;
+        const media = document.createElement(item.video ? "video" : "img");
+        media.src = base + (item.video ? "/video" : "/photo");
+        if (item.video) {
+          media.controls = true; media.preload = "none";
+          if (item.photo) media.poster = base + "/photo";
+        } else media.loading = "lazy";
+        const mediaColumn = document.createElement("div");
+        mediaColumn.className = "media-column";
+        mediaColumn.append(media);
+        mediaList.append(mediaColumn);
+        if (item.video) {
+          const seek = document.createElement("input");
+          seek.type = "range"; seek.min = "0"; seek.max = "0"; seek.step = "0.01";
+          seek.disabled = true;
+          seek.setAttribute("aria-label", "Seek video");
+          const time = document.createElement("output");
+          time.textContent = "0.00 s";
+          media.addEventListener("loadedmetadata", () => {
+            seek.max = String(media.duration); seek.disabled = !Number.isFinite(media.duration);
+          });
+          media.addEventListener("timeupdate", () => {
+            seek.value = String(media.currentTime); time.textContent = media.currentTime.toFixed(2) + " s";
+          });
+          seek.addEventListener("input", () => { media.pause(); media.currentTime = Number(seek.value); });
+          mediaColumn.append(seek, time);
+          const button = document.createElement("button");
+          button.textContent = "Add current frame";
+          const strip = document.createElement("div"); strip.className = "frames selected-frames";
+          function showFrame(file, source, capturedTime) {
+            const wrapper = document.createElement("div");
+            const preview = document.createElement("button");
+            preview.className = "frame-preview";
+            const image = document.createElement("img");
+            image.src = source;
+            image.alt = "Captured frame " + capturedTime;
+            preview.append(image);
+            preview.onclick = () => {
+              const dialog = document.createElement("dialog"); dialog.className = "image-dialog";
+              const full = image.cloneNode(); const close = document.createElement("button");
+              close.textContent = "Close preview"; close.onclick = () => dialog.close();
+              dialog.onclose = () => dialog.remove();
+              dialog.append(close, full); document.body.append(dialog); dialog.showModal();
+            };
+            const remove = document.createElement("button"); remove.textContent = "×";
+            remove.setAttribute("aria-label", "Remove captured frame");
+            remove.title = "Remove captured frame";
+            remove.className = "remove-frame";
+            remove.onclick = () => { frames.splice(frames.indexOf(file), 1); save(); wrapper.remove(); };
+            wrapper.append(preview, remove); strip.append(wrapper);
+          }
+          for (const file of frames.filter(file => file.startsWith("frame-" + item.id + "-"))) {
+            showFrame(file, `/api/jobs/${job.id}/frame/${file}`, "");
+          }
+          button.onclick = async () => {
+            try {
+              if (!media.videoWidth) throw new Error("Play the video before capturing.");
+              const canvas = document.createElement("canvas");
+              canvas.width = media.videoWidth; canvas.height = media.videoHeight;
+              canvas.getContext("2d").drawImage(media, 0, 0);
+              const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/jpeg", .95));
+              const response = await fetch(`/api/jobs/${job.id}/frames/${item.id}`, {method:"POST", body:blob});
+              if (!response.ok) throw new Error("Frame could not be saved.");
+              const saved = await response.json(); frames.push(saved.file);
+              save();
+              showFrame(saved.file, canvas.toDataURL("image/jpeg", .95), media.currentTime.toFixed(2) + " s");
+              appMessage("Frame saved.");
+            } catch (error) { appMessage(error.message, true); }
+          };
+          const suggest = document.createElement("button");
+          suggest.textContent = "Generate random frames";
+          suggest.className = "secondary";
+          const candidates = document.createElement("div");
+          candidates.className = "frames candidate-frames";
+          const pending = [];
+          const confirm = document.createElement("button");
+          confirm.textContent = "Confirm selected frames";
+          confirm.hidden = true;
+          function candidateCard(candidate) {
+            const wrapper = document.createElement("div");
+            const label = document.createElement("label");
+            const selected = document.createElement("input");
+            selected.type = "checkbox"; selected.checked = candidate.selected;
+            selected.onchange = () => { candidate.selected = selected.checked; };
+            const image = document.createElement("img"); image.src = candidate.source;
+            image.alt = "Candidate at " + candidate.time.toFixed(2) + " seconds";
+            label.append(selected, image);
+            const timestamp = document.createElement("span");
+            timestamp.textContent = candidate.time.toFixed(2) + " s";
+            wrapper.append(label, timestamp); candidates.append(wrapper);
+          }
+          suggest.onclick = async () => {
+            suggest.disabled = true; button.disabled = true; confirm.disabled = true;
+            const wasPaused = media.paused;
+            const previousTime = media.currentTime;
+            media.pause();
+            try {
+              if (!media.videoWidth || !Number.isFinite(media.duration)) {
+                throw new Error("Play the video once before generating frames.");
+              }
+              for (let index = pending.length - 1; index >= 0; index--) {
+                if (!pending[index].selected) pending.splice(index, 1);
+              }
+              candidates.replaceChildren();
+              pending.forEach(candidateCard);
+              for (let index = 0; index < 4; index++) {
+                appMessage("Generating frame " + (index + 1) + " of 4…");
+                const timestamp = Math.random() * Math.max(0, media.duration - 0.1);
+                await new Promise((resolve, reject) => {
+                  const timeout = setTimeout(() => finish(new Error("Video seek timed out. Try again.")), 20000);
+                  const sought = () => finish();
+                  const failed = () => finish(new Error("Video could not seek."));
+                  function finish(error) {
+                    clearTimeout(timeout);
+                    media.removeEventListener("seeked", sought);
+                    media.removeEventListener("error", failed);
+                    error ? reject(error) : resolve();
+                  }
+                  media.addEventListener("seeked", sought, {once:true});
+                  media.addEventListener("error", failed, {once:true});
+                  media.currentTime = timestamp;
+                });
+                const canvas = document.createElement("canvas");
+                canvas.width = media.videoWidth; canvas.height = media.videoHeight;
+                canvas.getContext("2d").drawImage(media, 0, 0);
+                const candidate = {time:media.currentTime, source:canvas.toDataURL("image/jpeg", .95), selected:false};
+                pending.push(candidate); candidateCard(candidate);
+              }
+              appMessage("Select frames to keep, generate another batch, or confirm.");
+            } catch (error) { appMessage(error.message, true); }
+            finally {
+              confirm.hidden = pending.length === 0;
+              suggest.disabled = false; button.disabled = false; confirm.disabled = false;
+              if (Number.isFinite(previousTime)) media.currentTime = previousTime;
+              if (!wasPaused) media.play().catch(() => {});
+            }
+          };
+          confirm.onclick = async () => {
+            confirm.disabled = true; suggest.disabled = true;
+            try {
+              for (const candidate of [...pending].filter(candidate => candidate.selected)) {
+                const bytes = atob(candidate.source.split(",")[1]);
+                const blob = new Blob([Uint8Array.from(bytes, character => character.charCodeAt(0))], {type:"image/jpeg"});
+                const response = await fetch(`/api/jobs/${job.id}/frames/${item.id}`, {method:"POST", body:blob});
+                if (!response.ok) throw new Error("A selected frame could not save. Confirm again to retry.");
+                const saved = await response.json();
+                frames.push(saved.file);
+                await save();
+                showFrame(saved.file, candidate.source, candidate.time.toFixed(2) + " s");
+                pending.splice(pending.indexOf(candidate), 1);
+              }
+              pending.length = 0; candidates.replaceChildren(); confirm.hidden = true;
+              appMessage("Selected frames confirmed and saved.");
+            } catch (error) {
+              candidates.replaceChildren(); pending.forEach(candidateCard);
+              appMessage(error.message, true);
+            } finally { confirm.disabled = false; suggest.disabled = false; }
+          };
+          mediaColumn.append(button, strip, suggest, candidates, confirm);
+        }
+      }
+      const captionLabel = document.createElement("label");
+      captionLabel.textContent = "Caption";
+      const caption = document.createElement("textarea");
+      caption.value = post.caption; caption.maxLength = 22000; caption.rows = 5;
+      captionLabel.append(caption);
+      const saveCaption = document.createElement("button");
+      saveCaption.textContent = "Save caption"; saveCaption.className = "secondary";
+      const captionStatus = document.createElement("span");
+      captionStatus.setAttribute("role", "status");
+      caption.addEventListener("input", () => { captionStatus.textContent = "Unsaved"; });
+      saveCaption.onclick = async () => {
+        saveCaption.disabled = true;
+        const value = caption.value;
+        try {
+          await request(`/api/jobs/${reviewJobId}/caption/${post.pk}`, {caption:value});
+          captionStatus.textContent = caption.value === value ? "Saved" : "Unsaved";
+        } catch (error) { appMessage(error.message, true); }
+        finally { saveCaption.disabled = false; }
+      };
+      const captionActions = document.createElement("div"); captionActions.className = "caption-actions";
+      captionActions.append(saveCaption, captionStatus);
+      card.append(captionLabel, captionActions); $("post-grid").append(card);
+    }
+    function selectTab(kind) {
+      $("post-grid").dataset.kind = kind;
+      $("unselect-all").textContent = "Unselect all " + kind;
+      $("unselect-all").onclick = async () => {
+        for (const card of $("post-grid").children) {
+          if (card.dataset.kind === kind) card.querySelector('input[type="checkbox"]').checked = false;
+        }
+        await save();
+        appMessage("All " + kind + " posts unselected.");
+      };
+      for (const card of $("post-grid").children) card.hidden = card.dataset.kind !== kind;
+      $("images-tab").setAttribute("aria-selected", String(kind === "images"));
+      $("videos-tab").setAttribute("aria-selected", String(kind === "videos"));
+    }
+    $("images-tab").onclick = () => selectTab("images");
+    $("videos-tab").onclick = () => selectTab("videos");
+    selectTab("images");
+    if (!job.export && !job.running) await save();
+    $("approve").onclick = () => post(`/api/jobs/${job.id}/approve`,
+      Object.fromEntries(Object.entries(choices).filter(([,v]) => v.check.checked).map(([id,v]) => [id,v.frames])));
+    if (job.export || job.running) {
+      for (const control of $("post-grid").querySelectorAll("input[type=checkbox], textarea, button")) {
+        if (!control.classList.contains("frame-preview")) control.disabled = true;
+      }
+      $("unselect-all").disabled = true;
+      $("approve").hidden = true;
+    } else {
+      $("unselect-all").disabled = false;
+      $("approve").hidden = false;
+      appMessage("Review posts and capture frames, then download selected media.");
+    }
+  } catch (error) { appMessage(error.message, true); }
+}
+
+async function loadDraft() {
+  const id = job.id;
+  try {
+    const draft = await request(`/api/jobs/${id}/draft`, undefined, "GET");
+    $("draft-review").hidden = !draft.products.length;
+    $("draft-products").replaceChildren();
+    const inputs = [];
+    function validate(state) {
+      inputs.forEach((input, index) => {
+        input.setAttribute("aria-invalid", String(state.conflicts.includes(index)));
+        input.closest("article").classList.toggle("sku-conflict", state.conflicts.includes(index));
+      });
+      $("sku-status").textContent = state.conflicts.length
+        ? state.conflicts.length + " products have conflicting or invalid SKUs. Use letters, numbers, underscores or hyphens."
+        : "All product and generated variant SKUs are unique.";
+      $("build-zip").disabled = Boolean(state.conflicts.length);
+    }
+    let saving = Promise.resolve();
+    for (const [index, product] of draft.products.entries()) {
+      const card = document.createElement("article"); card.className = "post-card";
+      const name = document.createElement("strong"); name.textContent = product.name;
+      const summary = document.createElement("p"); summary.className = "draft-summary";
+      summary.textContent = product.category + " | " + product.name + " | NPR " + product.price;
+      const variants = document.createElement("p");
+      variants.textContent = "Colors: " + (product.colors.join(", ") || "Unspecified") + " | Sizes: " + (product.sizes.join(", ") || "Unspecified");
+      const description = document.createElement("p"); description.className = "draft-description";
+      description.textContent = product.description;
+      const gallery = document.createElement("div"); gallery.className = "media-list";
+      for (let imageIndex = 0; imageIndex < product.images; imageIndex++) {
+        const image = document.createElement("img"); image.loading = "lazy";
+        image.src = `/api/jobs/${id}/draft-image/${index}/${imageIndex}`;
+        image.alt = product.name; image.className = "draft-image"; gallery.append(image);
+      }
+      const label = document.createElement("label"); label.textContent = "Product SKU";
+      const input = document.createElement("input"); input.value = product.sku; input.maxLength = 80;
+      inputs.push(input); label.append(input);
+      input.oninput = () => {
+        $("build-zip").disabled = true;
+        const values = inputs.map(field => field.value);
+        saving = saving.catch(() => {}).then(() => request(`/api/jobs/${id}/draft`, values)).then(validate);
+        saving.catch(error => appMessage(error.message, true));
+      };
+      card.append(label, gallery, summary, variants, description); $("draft-products").append(card);
+    }
+    validate(draft);
+    $("build-zip").onclick = async () => {
+      try { await saving; post(`/api/jobs/${id}/build-zip`); }
+      catch (error) { appMessage(error.message, true); }
+    };
+  } catch (error) { appMessage(error.message, true); }
+}
+
+$("revise-source").onclick = async () => {
+  try {
+    const revised = await request(`/api/jobs/${job.id}/revise`);
+    $("review").dataset.job = "";
+    watch(revised);
+  } catch (error) { appMessage(error.message, true); }
+};

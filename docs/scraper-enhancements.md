@@ -93,6 +93,9 @@ matching posts up to the requested count. With dates only, show the fetch
 limit alongside the results. Count video posts for the selection and show
 video items inside carousels separately when their metadata is available.
 
+A separate [pre-download post and media review draft](pre-download-media-review.md)
+covers thumbnails, manual video frame capture, and approving media before export.
+
 ## How to check the first release
 
 - Replay a controlled fixture based on the SHEY case. Two drafts should remain

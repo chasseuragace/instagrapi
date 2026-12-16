@@ -658,7 +658,7 @@ def write_zip(products: list[dict[str, Any]], output: Path, brand_slug: str) -> 
     with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
         for product in products:
             folder = f"{safe_slug(product['category'])}/{safe_slug(product['name'])}-{product['group_key']}"
-            sku = brand_slug[:8].upper() + "-IG-" + safe_slug(product["group_key"]).upper()[:24]
+            sku = product.get("sku") or brand_slug[:8].upper() + "-IG-" + safe_slug(product["group_key"]).upper()[:24]
             details = markdown_for(product, sku, brand_slug).encode("utf-8")
             archive.writestr(f"{folder}/details.md", details)
             count += 1
@@ -747,6 +747,7 @@ def curate_export(
     output: Path | None = None,
     report: Path | None = None,
     progress: Progress | None = None,
+    preview_only: bool = False,
 ) -> CatalogueExport:
     if chunk_size < 1 or not isfinite(delay) or delay < 0 or retries < 0:
         raise ValueError("Chunk size must be positive; delay and retries must be finite and non-negative.")
@@ -775,6 +776,24 @@ def curate_export(
     if not ready:
         return CatalogueExport(report, None)
 
+    if preview_only:
+        for product in ready:
+            product["sku"] = brand_slug[:8].upper() + "-IG-" + safe_slug(product["group_key"]).upper()[:24]
+        revisions = source / "revisions"
+        archives = sorted(revisions.iterdir(), key=lambda path: path.stat().st_mtime, reverse=True) if revisions.exists() else []
+        prior = next((path / "catalogue-draft.json" for path in archives if (path / "catalogue-draft.json").exists()), None)
+        if prior:
+            previous = json.loads(prior.read_text())["products"]
+            def identity(product):
+                return (product["group_key"], tuple(sorted(str(post.get("pk", post.get("id", ""))) for post in product["posts"])))
+            for product in ready:
+                matches = [old for old in previous if identity(old) == identity(product)]
+                if len(matches) == 1 and all(identity(product)[1]):
+                    product["sku"] = matches[0].get("sku", product["sku"])
+        draft = source / "catalogue-draft.json"
+        if not draft.exists():
+            draft.write_text(json.dumps({"brand_slug": brand_slug, "products": ready}, indent=2))
+        return CatalogueExport(report, None, len(ready))
     output = output or source / f"{brand_slug}-import-ready.zip"
     output.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=output.parent, suffix=".zip.tmp", delete=False) as temporary:
